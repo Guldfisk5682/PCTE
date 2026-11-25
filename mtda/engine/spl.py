@@ -1,4 +1,4 @@
-"""Single-source source-enhanced pseudo-labels; no auxiliary objectives."""
+"""Single-source source-enhanced pseudo-labels and soft cross-entropy."""
 
 import torch
 from torch.nn import functional as F

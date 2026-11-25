@@ -2,29 +2,30 @@
 
 ## Project Structure & Module Organization
 
-This repository adapts official Clustering Reinforcement Prompt Learning (CRPL) to single-source, multiple-target domain adaptation (MTDA). The implementation contract is `.codex/plan.md`. Preserve upstream entry points (`main.py`, `main_PGA.py`, and corruption variants), `model.py`, and the bundled `clip_custom/` implementation.
+This repository implements **PCTE** (Progressive Cross-Target Teacher Ensemble) for single-source, multiple-target domain adaptation (MTDA) on frozen CLIP, along with SPL baselines (`A`, `B`, `C`, `Source-Only`, `Zero-Shot`) and VLM competitor adapters (`DAPrompt`, `AD-CLIP`).
 
-Put the new CLI in `train_mtda.py`, reusable migration code in `mtda/`, experiment runners and summarizers in `scripts/`, and synthetic regression tests in `tests/`. Record upstream provenance and implementation decisions in `docs/`. Store generated checkpoints and logs under `runs/mtda_spl/` and result tables under `reports/`; keep datasets and pretrained weights outside Git.
+- `train.py`: unified CLI entry point supporting all methods, CLIP backbones (`RN50`, `RN101`, `ViT-*`), and datasets (`officehome`, `office31`, `domainnet126`, `auto`).
+- `mtda/data/`: dataset registry (`registry.py`), label-free target datasets & batch streams (`datasets.py`), and visual feature caching (`cache.py`).
+- `mtda/models/`: backbone-agnostic frozen CLIP loader (`clip_loader.py`) and prompt generators (`prompts.py`).
+- `mtda/engine/`: SPL loss (`spl.py`), cross-target teachers (`teachers.py`), E2H progressive scheduling (`schedule.py`), training steps (`training.py`), evaluation (`evaluate.py`), optional diagnostics (`diagnostics.py`), and unified run lifecycle (`runner.py`).
+- `mtda/competitors/`: `DAPrompt` and `AD-CLIP` adapters supporting multi-dataset and RN50/RN101 backbones.
+- `scripts/`: `run_matrix.py`, `summarize.py`, `setup_vlm_competitors.py`, plus `scripts/archive/` for legacy Office-Home analysis scripts.
+- `archive/`: archived upstream CRPL entry points (`archive/upstream_crpl/`), legacy entry points (`archive/legacy_entrypoints/`), and follow-up provenance code (`archive/reliability_followup/`). The pre-cleanup Office-Home snapshot is tagged as `archive/officehome-v1`.
+- Preserve bundled `clip_custom/`, `docs/`, and `reports/`. Keep datasets, pretrained weights, and `runs/` outside Git.
 
 ## Build, Test, and Development Commands
 
-Use a Python environment with PyTorch, torchvision, and the dependencies listed in `requirements-mtda.txt`; this project has no compilation step.
+Use a Python environment with PyTorch, torchvision, and `requirements-mtda.txt`.
 
-- `python train_mtda.py --help`: inspect single-run configuration.
-- `python -m pytest -q`: run synthetic correctness tests without downloading data.
-- `python scripts/run_officehome_mtda.py --help`: inspect the A/B/C experiment matrix runner.
-- `python scripts/summarize_mtda.py --runs-dir runs/mtda_spl`: regenerate experiment tables and the report.
-
-Pass dataset, checkpoint, and device paths explicitly. Start real-data validation with a short run before launching the full matrix.
+- `python -m pytest -q`: run synthetic regression tests without downloading data.
+- `python train.py --help`: inspect unified single-run CLI options.
+- `python scripts/run_matrix.py --help`: inspect multi-GPU experiment matrix runner.
+- `python scripts/summarize.py --runs-dir runs --output-dir reports/summary`: aggregate completed runs by dataset and backbone.
 
 ## Coding Style & Naming Conventions
 
-Use four-space indentation in new Python files, `snake_case` for functions and modules, and `PascalCase` for classes. Keep tensor shapes and domain identities explicit. Prefer small modules and clear assertions over additional frameworks. No upstream formatter or linter configuration is established; avoid unrelated formatting changes.
+Use four-space indentation, `snake_case` for functions/modules, and `PascalCase` for classes. Keep tensor shapes and domain identities explicit. Prefer small modules and clear assertions.
 
-## Testing Guidelines
+## Testing & Contract Guidelines
 
-Use pytest with `test_*.py` files and deterministic synthetic tensors. Verify prompt sharing and gradient isolation, detached SPL teachers, cumulative centroid statistics, checkpoint restoration, and complete evaluation batches. No numerical coverage threshold is specified. Target training datasets must never expose class labels to the trainer. Freeze CLIP and optimize only prompt parameters; preserve the SPL-only loss contract.
-
-## Commit & Pull Request Guidelines
-
-Upstream history uses short summaries such as `clean` and `ViT and corruptions`, without a strict convention. Write descriptive imperative subjects, for example `Add detached single-source SPL teacher`. Pull requests should explain behavior, link relevant issues or plan sections, list validation commands, and distinguish completed experiments from pending runs. Include seeds, configuration, and upstream SHA for reported results; never select checkpoints using target accuracy.
+Target training datasets (`UnlabeledImages`) must never expose class labels to trainers. Freeze CLIP (`requires_grad_(False)` + `.eval()`) and optimize only prompt/adapter parameters. Never select checkpoints using target accuracy; evaluate fixed final budgets across complete target datasets.

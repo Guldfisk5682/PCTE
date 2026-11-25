@@ -180,9 +180,11 @@ def test_adclip_vectorized_losses_match_native_single_target_reduction():
     torch.testing.assert_close(actual,expected)
 
 
-def test_conditional_evaluation_keeps_last_partial_batch(monkeypatch):
+def test_conditional_evaluation_keeps_last_partial_batch():
     from mtda.competitors import offline
-    monkeypatch.setattr(offline,'SourceImages',lambda *args:SimpleNamespace(labels=torch.zeros(43,dtype=torch.long)))
+    resolved = SimpleNamespace(
+        labeled_dataset=lambda domain, transform=None: SimpleNamespace(labels=torch.zeros(43, dtype=torch.long))
+    )
     class Classifier:
         targets=('target',)
         scale=torch.tensor(1.)
@@ -192,7 +194,7 @@ def test_conditional_evaluation_keeps_last_partial_batch(monkeypatch):
             assert len(features)==len(statistics[0])
             return torch.tensor([1.,0.]).expand(len(features),-1)
     cache={'target':{'features':torch.randn(43,5),'statistics':[torch.randn(43,3,4)]}}
-    result,predictions=offline.evaluate(Classifier(),{'target':Path('/unused')},cache,['one','two'],text_microbatch=16,limit=37)
+    result,predictions=offline.evaluate(Classifier(),resolved,cache,text_microbatch=16,limit=37)
     assert result['target']['samples']==37 and len(predictions['target'])==37
-    result,predictions=offline.evaluate(Classifier(),{'target':Path('/unused')},cache,['one','two'],text_microbatch=16)
+    result,predictions=offline.evaluate(Classifier(),resolved,cache,text_microbatch=16)
     assert result['target']['samples']==43 and result['target']['accuracy']==1.

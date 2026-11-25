@@ -1,4 +1,4 @@
-"""Explicit prompt sharing and deterministic, domain-stable initialization."""
+"""Explicit prompt sharing, deterministic domain-stable initialization, and CLIP prompt wrapper."""
 
 import hashlib
 
@@ -15,7 +15,7 @@ def context_template(shape, seed, identity):
 
 class MTDAPromptGenerator(nn.Module):
     def __init__(self, classnames, clip_model, tokenize, source, targets,
-                 variant="A", seed=42, m1=16, m2=16):
+                 variant="B", seed=42, m1=16, m2=16):
         super().__init__()
         if variant not in ("A", "B", "C"):
             raise ValueError("variant must be A, B, or C")
@@ -51,17 +51,26 @@ class MTDAPromptGenerator(nn.Module):
             embeddings = clip_model.token_embedding(tokens.to(clip_model.ln_final.weight.device)).float()
         self.register_buffer("tokenized_prompts", tokens)
         self.register_buffer("token_prefix", embeddings[:, :1].clone())
-        self.register_buffer("token_suffix", embeddings[:, 1 + m1 + m2:].clone())
+        self.register_buffer("token_suffix", embeddings[:, 1 + m1 + m2 :].clone())
 
     def class_context(self, domain):
         key = self.domain_keys[domain] if self.variant == "B" else "shared"
         return self.class_contexts[key]
 
+    def domain_context(self, domain):
+        return self.domain_contexts[self.domain_keys[domain]]
+
     def forward(self, domain):
-        context = self.domain_contexts[self.domain_keys[domain]]
-        return torch.cat((self.token_prefix, self.class_context(domain),
-                          context.unsqueeze(0).expand(len(self.classnames), -1, -1),
-                          self.token_suffix), dim=1)
+        context = self.domain_context(domain)
+        return torch.cat(
+            (
+                self.token_prefix,
+                self.class_context(domain),
+                context.unsqueeze(0).expand(len(self.classnames), -1, -1),
+                self.token_suffix,
+            ),
+            dim=1,
+        )
 
 
 class PromptModel(nn.Module):
@@ -99,3 +108,25 @@ class PromptModel(nn.Module):
         if domain not in self.prompts.targets:
             raise ValueError(f"not a target domain: {domain}")
         return self.forward_text(domain)
+
+
+class SourcePredictor:
+    """Evaluates target domains strictly using the trained source prompt."""
+
+    def __init__(self, model):
+        self.model = model
+        self.prompts = model.prompts
+        self.base_features = model.base_features
+
+    @property
+    def scale(self):
+        return self.model.scale
+
+    def eval(self):
+        self.model.eval()
+        return self
+
+    def forward_target_text(self, domain):
+        if domain not in self.prompts.targets:
+            raise ValueError(f"not an evaluation target: {domain}")
+        return self.model.forward_source_text()

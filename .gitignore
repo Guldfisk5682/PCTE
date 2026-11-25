@@ -13,9 +13,9 @@ runs/
 .venv*/
 
 # Local data, pretrained weights, credentials, and generated model artifacts.
-data/
-datasets/
-weights/
+/data/
+/datasets/
+/weights/
 *.pt
 *.pth
 *.ckpt

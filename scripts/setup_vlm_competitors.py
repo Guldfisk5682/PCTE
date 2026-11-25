@@ -47,7 +47,7 @@ def main():
     args = cli.parse_args()
     for name in REPOSITORIES:
         install(name, args.workspace.resolve() / name)
-    print("Run train_vlm_competitors.py from the PCTE checkout with explicit repository paths.")
+    print("Run `python train.py --method DAPrompt|ADCLIP-Registered ...` with explicit repository paths.")
 
 
 if __name__ == "__main__":
