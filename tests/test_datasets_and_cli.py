@@ -242,6 +242,16 @@ def test_matrix_jobs_and_unified_summarizer(tmp_path):
                     }
                     (p / "metrics.json").write_text(json.dumps(metrics))
 
+    # Coexistence of explicit zero_shot runs and trained runs with embedded zero_shot must not collide
+    for src in ("Amazon", "DSLR", "Webcam"):
+        targets = [d for d in ("Amazon", "DSLR", "Webcam") if d != src]
+        p = runs_dir / "office31" / "RN50" / "zero_shot" / src / "seed_42"
+        p.mkdir(parents=True)
+        (p / "metrics.json").write_text(json.dumps({
+            "method": "zero_shot", "dataset": "office31", "backbone": "RN50", "source": src,
+            "targets": {t: {"accuracy": 0.65, "zero_shot": 0.65} for t in targets},
+        }))
+
     result = summarize(runs_dir, tmp_path / "reports")
     assert set(result) == {("office31", "RN50"), ("office31", "RN101")}
     macro_all = next(r for r in result[("office31", "RN101")]["macro"] if r["source"] == "All")

@@ -159,8 +159,18 @@ def _resolve_targets(resolved, source, args):
     return targets
 
 
+def _method_label(args):
+    graph = getattr(args, "teacher_graph", "full")
+    if args.method in VARIANTS and graph != "full":
+        if graph == "entropy_gate":
+            margin = getattr(args, "entropy_margin", 0.1)
+            return f"{args.method}_eg{margin:g}"
+        return f"{args.method}_{graph}"
+    return args.method
+
+
 def _run_dir(args, dataset_name, backbone, source, targets):
-    base = Path(args.output_dir) / dataset_name / backbone.replace("/", "_").replace("@", "_") / args.method
+    base = Path(args.output_dir) / dataset_name / backbone.replace("/", "_").replace("@", "_") / _method_label(args)
     label = source.replace(" ", "_")
     if args.method == "C":
         label = f"{label}_to_{targets[0].replace(' ', '_')}"
@@ -585,12 +595,26 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
         for domain in [source, *targets]
     }
     source_bank = SourceCentroidBank(len(names), caches[source].z_pre.shape[-1]).to(args.device)
-    registry = TeacherRegistry(targets, len(names), caches[source].z_pre.shape[-1], args.device)
+    teacher_graph = getattr(args, "teacher_graph", "full")
+    entropy_margin = getattr(args, "entropy_margin", 0.1)
+    order_entropies = {d: s["mean_entropy"] for d, s in order["statistics"].items()}
+    registry = TeacherRegistry(
+        targets,
+        len(names),
+        caches[source].z_pre.shape[-1],
+        args.device,
+        teacher_graph=teacher_graph,
+        order=order["order"],
+        entropies=order_entropies,
+        entropy_margin=entropy_margin,
+    )
     branches = BranchOptimizers(model, args.steps, args.learning_rate)
 
     config = {
-        "method": args.method,
+        "method": _method_label(args),
         "variant": args.method,
+        "teacher_graph": teacher_graph,
+        "entropy_margin": entropy_margin if teacher_graph == "entropy_gate" else None,
         "dataset": resolved.name,
         "layout": resolved.layout,
         "backbone": backbone,

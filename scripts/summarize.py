@@ -62,6 +62,7 @@ def summarize(runs_dir, output_dir, dataset_filter=None, backbone_filter=None):
         seeds = sorted({seed for _, _, seed, _ in items})
 
         scores = {}
+        inferred_zs = {}
         tasks_set = set()
         resources = []
         for method, source, seed, run in items:
@@ -73,7 +74,7 @@ def summarize(runs_dir, output_dir, dataset_filter=None, backbone_filter=None):
                 tasks_set.add((source, target))
                 if "zero_shot" in metric and method != "zero_shot":
                     zs_key = (seed, source, target, "zero_shot")
-                    scores.setdefault(zs_key, 100.0 * metric["zero_shot"])
+                    inferred_zs.setdefault(zs_key, 100.0 * metric["zero_shot"])
             resources.append({
                 "dataset": dataset,
                 "backbone": backbone,
@@ -83,6 +84,8 @@ def summarize(runs_dir, output_dir, dataset_filter=None, backbone_filter=None):
                 "training_seconds": run.get("training_seconds", 0.0),
                 "peak_memory_bytes": run.get("peak_memory_bytes", 0),
             })
+        for zs_key, zs_val in inferred_zs.items():
+            scores.setdefault(zs_key, zs_val)
 
         all_methods = (["zero_shot", *[m for m in methods if m != "zero_shot"]]
                        if any(k[3] == "zero_shot" for k in scores) else methods)

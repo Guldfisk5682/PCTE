@@ -5,6 +5,7 @@ from .schedule import MODES, SEQUENTIAL, VARIANTS, BudgetSchedule, default_admis
 from .spl import compute_spl_soft_targets, soft_cross_entropy
 from .teachers import (
     FUSION_MODES,
+    TEACHER_GRAPHS,
     SourceCentroidBank,
     TargetDomainClassBank,
     TeacherRegistry,
@@ -25,6 +26,7 @@ __all__ = [
     "MODES",
     "SEQUENTIAL",
     "SourceCentroidBank",
+    "TEACHER_GRAPHS",
     "TargetDomainClassBank",
     "TeacherRegistry",
     "TeacherSnapshot",

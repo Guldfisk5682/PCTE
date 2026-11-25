@@ -8,7 +8,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 from mtda.competitors.experiment import COMPETITOR_METHODS
 from mtda.data import DATASET_ALIASES
-from mtda.engine import ALL_METHODS
+from mtda.engine import ALL_METHODS, TEACHER_GRAPHS
 
 
 def build_parser():
@@ -34,6 +34,8 @@ def build_parser():
     cli.add_argument("--beta", type=float, default=10.0)
     cli.add_argument("--refresh-interval", type=int, default=200)
     cli.add_argument("--admission-fractions", nargs="+", type=float, help="progressive admission fractions (auto-spaced by target count if omitted)")
+    cli.add_argument("--teacher-graph", choices=TEACHER_GRAPHS, default="full", help="cross-target teacher topology: full (bidirectional), e2h (strict unidirectional), or entropy_gate")
+    cli.add_argument("--entropy-margin", type=float, default=0.1, help="max H(teacher)-H(student) tolerance for --teacher-graph entropy_gate")
     cli.add_argument("--target-order", nargs="+", help="manual target difficulty order")
     cli.add_argument("--order-mode", choices=["auto", "zero_shot"], default="auto")
     cli.add_argument("--order-file", help="optional cached E2H order JSON path")
@@ -77,8 +79,8 @@ def main():
             cli.error(f"--{name.replace('_', '-')} must be positive")
     if args.workers < 0 or args.eval_every < 0 or args.evaluation_limit < 0:
         cli.error("workers and evaluation intervals cannot be negative")
-    if args.learning_rate <= 0 or args.lambda_target < 0 or args.beta < 0 or not 0 < args.threshold <= 1:
-        cli.error("invalid learning rate, loss scale, beta, or threshold")
+    if args.learning_rate <= 0 or args.lambda_target < 0 or args.beta < 0 or args.entropy_margin < 0 or not 0 < args.threshold <= 1:
+        cli.error("invalid learning rate, loss scale, beta, entropy margin, or threshold")
     if args.stop_after is not None and args.stop_after < 1:
         cli.error("--stop-after must be positive")
 

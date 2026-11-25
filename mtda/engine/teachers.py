@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from .spl import compute_spl_soft_targets
 
 FUSION_MODES = ("base", "uniform", "distance")
+TEACHER_GRAPHS = ("full", "e2h", "entropy_gate")
 
 
 class SourceCentroidBank(nn.Module):
@@ -190,9 +191,19 @@ class TargetDomainClassBank:
 
 
 class TeacherRegistry:
-    def __init__(self, targets, classes, dimensions, device="cpu"):
+    def __init__(self, targets, classes, dimensions, device="cpu",
+                 teacher_graph="full", order=None, entropies=None, entropy_margin=0.1):
+        if teacher_graph not in TEACHER_GRAPHS:
+            raise ValueError(f"unknown teacher_graph: {teacher_graph}")
+        if entropy_margin < 0:
+            raise ValueError("entropy_margin must be nonnegative")
         self.snapshots = {}
         self.bank = TargetDomainClassBank(targets, classes, dimensions, device)
+        self.teacher_graph = teacher_graph
+        self.order = tuple(order) if order is not None else tuple(targets)
+        self.rank = {d: i for i, d in enumerate(self.order)}
+        self.entropies = dict(entropies) if entropies is not None else {}
+        self.entropy_margin = float(entropy_margin)
 
     def commit(self, snapshot, bank_result=None):
         if bank_result is not None:
@@ -201,8 +212,20 @@ class TeacherRegistry:
             self.bank.replace(snapshot.domain, bank_result)
         self.snapshots[snapshot.domain] = snapshot
 
+    def can_teach(self, teacher_domain, student_domain):
+        if teacher_domain == student_domain or teacher_domain not in self.snapshots:
+            return False
+        if self.teacher_graph == "full":
+            return True
+        if self.teacher_graph == "e2h":
+            return self.rank[teacher_domain] < self.rank[student_domain]
+        # entropy_gate: allow teacher if its label-free initial entropy is within student + margin
+        if teacher_domain not in self.entropies or student_domain not in self.entropies:
+            return self.rank[teacher_domain] < self.rank[student_domain]
+        return self.entropies[teacher_domain] <= self.entropies[student_domain] + self.entropy_margin
+
     def references(self, current):
-        return [d for d in self.bank.targets if d != current and d in self.snapshots]
+        return [d for d in self.bank.targets if self.can_teach(d, current)]
 
     def state_dict(self):
         return {

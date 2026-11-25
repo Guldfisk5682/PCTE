@@ -280,3 +280,28 @@ def test_b_with_fixed_source_teacher_is_invariant_to_joint_sequential_and_revers
     for objects in (sequential, reverse):
         for name, value in joint[0].prompts.state_dict().items():
             torch.testing.assert_close(value, objects[0].prompts.state_dict()[name], rtol=0, atol=0)
+
+
+def test_teacher_graph_e2h_and_entropy_gate_block_hard_to_easy_contamination():
+    text = F.normalize(torch.eye(3, 5), dim=-1)
+    # Order: easy (0.20) -> mid (0.27) -> hard (0.55)
+    order = ("easy", "mid", "hard")
+    entropies = {"easy": 0.20, "mid": 0.27, "hard": 0.55}
+
+    reg_e2h = TeacherRegistry(order, 3, 5, teacher_graph="e2h", order=order, entropies=entropies)
+    for d in order:
+        reg_e2h.commit(snapshot(d, text))
+    assert reg_e2h.references("easy") == []
+    assert reg_e2h.references("mid") == ["easy"]
+    assert reg_e2h.references("hard") == ["easy", "mid"]
+
+    # entropy_gate with margin 0.10: mid (0.27) can still teach easy (0.20 + 0.10 = 0.30),
+    # while hard (0.55) is blocked from teaching both easy and mid.
+    reg_gate = TeacherRegistry(
+        order, 3, 5, teacher_graph="entropy_gate", order=order, entropies=entropies, entropy_margin=0.10
+    )
+    for d in order:
+        reg_gate.commit(snapshot(d, text))
+    assert reg_gate.references("easy") == ["mid"]
+    assert reg_gate.references("mid") == ["easy"]
+    assert reg_gate.references("hard") == ["easy", "mid"]
