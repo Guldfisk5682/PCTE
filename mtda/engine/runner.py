@@ -161,10 +161,16 @@ def _resolve_targets(resolved, source, args):
 
 def _method_label(args):
     graph = getattr(args, "teacher_graph", "full")
-    if args.method in VARIANTS and graph != "full":
+    if args.method in VARIANTS and MODES[args.method] != "base" and graph != "full":
         if graph == "entropy_gate":
             margin = getattr(args, "entropy_margin", 0.1)
             return f"{args.method}_eg{margin:g}"
+        if graph == "ratio_gate":
+            ratio = getattr(args, "entropy_ratio", 1.5)
+            return f"{args.method}_rg{ratio:g}"
+        if graph == "soft_asym":
+            alpha = getattr(args, "asym_alpha", 3.0)
+            return f"{args.method}_sa{alpha:g}"
         return f"{args.method}_{graph}"
     return args.method
 
@@ -597,6 +603,8 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
     source_bank = SourceCentroidBank(len(names), caches[source].z_pre.shape[-1]).to(args.device)
     teacher_graph = getattr(args, "teacher_graph", "full")
     entropy_margin = getattr(args, "entropy_margin", 0.1)
+    entropy_ratio = getattr(args, "entropy_ratio", 1.5)
+    asym_alpha = getattr(args, "asym_alpha", 3.0)
     order_entropies = {d: s["mean_entropy"] for d, s in order["statistics"].items()}
     registry = TeacherRegistry(
         targets,
@@ -607,6 +615,8 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
         order=order["order"],
         entropies=order_entropies,
         entropy_margin=entropy_margin,
+        entropy_ratio=entropy_ratio,
+        asym_alpha=asym_alpha,
     )
     branches = BranchOptimizers(model, args.steps, args.learning_rate)
 
@@ -615,6 +625,8 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
         "variant": args.method,
         "teacher_graph": teacher_graph,
         "entropy_margin": entropy_margin if teacher_graph == "entropy_gate" else None,
+        "entropy_ratio": entropy_ratio if teacher_graph == "ratio_gate" else None,
+        "asym_alpha": asym_alpha if teacher_graph == "soft_asym" else None,
         "dataset": resolved.name,
         "layout": resolved.layout,
         "backbone": backbone,
@@ -749,6 +761,17 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
             torch.save({**envelope(step, event, domain), "snapshot": snapshot.state_dict(), "prediction": own},
                        root / "teacher_snapshots" / f"{step:06d}_{event}_{domain.replace(' ', '_')}.pt")
         registry.commit(snapshot, candidate)
+        if teacher_graph == "soft_asym":
+            record["teacher_weights_for_each_target"] = {
+                d: {
+                    dom: float(w)
+                    for dom, w in zip(
+                        ["Source", *registry.references(d)],
+                        registry.teacher_weights(d, registry.references(d)).tolist(),
+                    )
+                }
+                for d in targets
+            }
         record["refresh_seconds"] = time.monotonic() - tic
         record["teacher_version"] = envelope(step, event)["teacher_version"]
         append_event(root / "events.jsonl", record)

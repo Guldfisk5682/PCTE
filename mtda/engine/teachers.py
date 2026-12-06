@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+import math
 
 import torch
 from torch import nn
@@ -10,7 +11,7 @@ from torch.nn import functional as F
 from .spl import compute_spl_soft_targets
 
 FUSION_MODES = ("base", "uniform", "distance")
-TEACHER_GRAPHS = ("full", "e2h", "entropy_gate")
+TEACHER_GRAPHS = ("full", "e2h", "entropy_gate", "ratio_gate", "soft_asym")
 
 
 class SourceCentroidBank(nn.Module):
@@ -192,11 +193,16 @@ class TargetDomainClassBank:
 
 class TeacherRegistry:
     def __init__(self, targets, classes, dimensions, device="cpu",
-                 teacher_graph="full", order=None, entropies=None, entropy_margin=0.1):
+                 teacher_graph="full", order=None, entropies=None,
+                 entropy_margin=0.1, entropy_ratio=1.5, asym_alpha=3.0):
         if teacher_graph not in TEACHER_GRAPHS:
             raise ValueError(f"unknown teacher_graph: {teacher_graph}")
         if entropy_margin < 0:
             raise ValueError("entropy_margin must be nonnegative")
+        if entropy_ratio < 1.0:
+            raise ValueError("entropy_ratio must be >= 1.0")
+        if asym_alpha < 0:
+            raise ValueError("asym_alpha must be nonnegative")
         self.snapshots = {}
         self.bank = TargetDomainClassBank(targets, classes, dimensions, device)
         self.teacher_graph = teacher_graph
@@ -204,6 +210,8 @@ class TeacherRegistry:
         self.rank = {d: i for i, d in enumerate(self.order)}
         self.entropies = dict(entropies) if entropies is not None else {}
         self.entropy_margin = float(entropy_margin)
+        self.entropy_ratio = float(entropy_ratio)
+        self.asym_alpha = float(asym_alpha)
 
     def commit(self, snapshot, bank_result=None):
         if bank_result is not None:
@@ -215,17 +223,37 @@ class TeacherRegistry:
     def can_teach(self, teacher_domain, student_domain):
         if teacher_domain == student_domain or teacher_domain not in self.snapshots:
             return False
-        if self.teacher_graph == "full":
+        if self.teacher_graph in ("full", "soft_asym"):
             return True
         if self.teacher_graph == "e2h":
             return self.rank[teacher_domain] < self.rank[student_domain]
-        # entropy_gate: allow teacher if its label-free initial entropy is within student + margin
         if teacher_domain not in self.entropies or student_domain not in self.entropies:
             return self.rank[teacher_domain] < self.rank[student_domain]
-        return self.entropies[teacher_domain] <= self.entropies[student_domain] + self.entropy_margin
+        if self.teacher_graph == "entropy_gate":
+            # Allow teacher if its label-free initial entropy is within student + margin.
+            return self.entropies[teacher_domain] <= self.entropies[student_domain] + self.entropy_margin
+        # ratio_gate: scale-free dimensionless entropy ratio gate.
+        return self.entropies[teacher_domain] <= self.entropy_ratio * max(self.entropies[student_domain], 1e-12)
 
     def references(self, current):
         return [d for d in self.bank.targets if self.can_teach(d, current)]
+
+    def teacher_weights(self, student_domain, other_domains, device="cpu", dtype=torch.float32):
+        if not other_domains:
+            return torch.ones(1, device=device, dtype=dtype)
+        if self.teacher_graph != "soft_asym":
+            return torch.full((1 + len(other_domains),), 1.0 / (1 + len(other_domains)), device=device, dtype=dtype)
+        raw_weights = [1.0]
+        for domain in other_domains:
+            if domain not in self.entropies or student_domain not in self.entropies:
+                weight = 1.0 if self.rank[domain] < self.rank[student_domain] else 0.0
+            else:
+                student_entropy = max(self.entropies[student_domain], 1e-12)
+                excess = max(0.0, self.entropies[domain] / student_entropy - 1.0)
+                weight = math.exp(-self.asym_alpha * excess)
+            raw_weights.append(weight)
+        tensor = torch.tensor(raw_weights, device=device, dtype=dtype)
+        return tensor / tensor.sum()
 
     def state_dict(self):
         return {
@@ -263,7 +291,8 @@ def ensemble_spl(raw, base, source_text, scale, source_bank, registry, current,
     similarities = torch.einsum("bd,nkd->bnk", z, texts)
     distances, valid = None, None
     if mode != "distance":
-        weights = torch.full_like(similarities, 1 / len(domains))
+        domain_weights = registry.teacher_weights(current, other_domains, similarities.device, similarities.dtype)
+        weights = domain_weights.view(1, -1, 1).expand_as(similarities).clone()
     else:
         indices = [registry.bank.targets.index(d) for d in other_domains]
         for domain in other_domains:
@@ -280,6 +309,9 @@ def ensemble_spl(raw, base, source_text, scale, source_bank, registry, current,
         distances = torch.full_like(similarities, torch.inf)
         distances.flatten(1)[:, valid.flatten()] = computed
         inputs = (-beta * distances).masked_fill(~valid[None], -torch.inf)
+        if registry.teacher_graph == "soft_asym":
+            domain_weights = registry.teacher_weights(current, other_domains, similarities.device, similarities.dtype)
+            inputs = inputs + domain_weights.clamp_min(1e-12).log().view(1, -1, 1)
         fallback = ~valid[0]
         inputs[:, :, fallback] = -torch.inf
         inputs[:, 0, fallback] = 0

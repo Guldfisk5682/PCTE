@@ -11,13 +11,15 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 
 from mtda.competitors.experiment import COMPETITOR_METHODS
 from mtda.data import DATASET_ALIASES, resolve_dataset
-from mtda.engine import ALL_METHODS
+from mtda.engine import ALL_METHODS, TEACHER_GRAPHS
+from mtda.engine.runner import _method_label
 
 ZONE = timezone(timedelta(hours=8))
 
@@ -56,12 +58,22 @@ def main():
     cli.add_argument("--adclip-repo", default="/home/tangxunchi/workspace/AD-CLIP")
     cli.add_argument("--daprompt-repo", default="/home/tangxunchi/workspace/DAPrompt")
     cli.add_argument("--order-mode", choices=["auto", "zero_shot"], default="auto")
+    cli.add_argument("--order-teacher-root", help="optional directory of pre-trained source_only checkpoints")
+    cli.add_argument("--teacher-graph", choices=TEACHER_GRAPHS, default="full")
+    cli.add_argument("--entropy-margin", type=float, default=0.1)
+    cli.add_argument("--entropy-ratio", type=float, default=1.5)
+    cli.add_argument("--asym-alpha", type=float, default=3.0)
+    cli.add_argument("--eval-every", type=int, default=None)
     cli.add_argument("--resume-failed", action="store_true")
     cli.add_argument("--dry-run", action="store_true")
     args = cli.parse_args()
 
     if len(set(args.devices)) != len(args.devices) or len(set(args.seeds)) != len(args.seeds):
         cli.error("devices and seeds must be unique")
+    if args.entropy_margin < 0 or args.entropy_ratio < 1.0 or args.asym_alpha < 0:
+        cli.error("invalid entropy gate margin, ratio, or asym alpha")
+    if args.eval_every is not None and args.eval_every < 0:
+        cli.error("--eval-every cannot be negative")
 
     resolved = resolve_dataset(args.data_root, dataset=args.dataset, list_dir=args.list_dir, split=args.split)
     sources = (
@@ -89,11 +101,19 @@ def main():
         "--adclip-repo", args.adclip_repo,
         "--daprompt-repo", args.daprompt_repo,
         "--order-mode", args.order_mode,
+        "--teacher-graph", args.teacher_graph,
+        "--entropy-margin", str(args.entropy_margin),
+        "--entropy-ratio", str(args.entropy_ratio),
+        "--asym-alpha", str(args.asym_alpha),
     ]
     if args.list_dir:
         common += ["--list-dir", args.list_dir]
     if args.split != "all":
         common += ["--split", args.split]
+    if args.order_teacher_root:
+        common += ["--order-teacher-root", args.order_teacher_root]
+    if args.eval_every is not None:
+        common += ["--eval-every", str(args.eval_every)]
 
     # Precompute frozen visual feature caches once up front
     if any(m not in COMPETITOR_METHODS for m in args.methods):
@@ -120,7 +140,14 @@ def main():
 
     def execute(job):
         method, source, target, seed = job
-        key = f"{method}/{source}" + (f"->{target}" if target else "") + f"/seed_{seed}"
+        label = _method_label(SimpleNamespace(
+            method=method,
+            teacher_graph=args.teacher_graph,
+            entropy_margin=args.entropy_margin,
+            entropy_ratio=args.entropy_ratio,
+            asym_alpha=args.asym_alpha,
+        ))
+        key = f"{label}/{source}" + (f"->{target}" if target else "") + f"/seed_{seed}"
         device = devices.get()
         try:
             cmd = [

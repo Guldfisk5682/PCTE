@@ -8,7 +8,7 @@ from torch import nn
 
 from mtda.competitors.cache import frozen_features
 from mtda.data import resolve_dataset
-from mtda.engine import runner
+from mtda.engine import TeacherRegistry, runner
 from mtda.models import infer_clip_backbone
 from scripts.run_matrix import build_jobs
 from scripts.summarize import summarize
@@ -258,3 +258,29 @@ def test_matrix_jobs_and_unified_summarizer(tmp_path):
     assert macro_all["B"] == pytest.approx(70.5)
     assert macro_all["R4"] == pytest.approx(75.5)
     assert macro_all["zero_shot"] == pytest.approx(65.0)
+
+
+def test_scale_free_teacher_graph_cli_labels_and_validation():
+    cli = build_parser()
+    args_rg = cli.parse_args([
+        "--method", "R4", "--data-root", ".", "--clip-checkpoint", "RN50",
+        "--source", "Art", "--teacher-graph", "ratio_gate", "--entropy-ratio", "1.5",
+    ])
+    assert runner._method_label(args_rg) == "R4_rg1.5"
+
+    args_sa = cli.parse_args([
+        "--method", "R4", "--data-root", ".", "--clip-checkpoint", "RN50",
+        "--source", "Art", "--teacher-graph", "soft_asym", "--asym-alpha", "3.0",
+    ])
+    assert runner._method_label(args_sa) == "R4_sa3"
+
+    args_r0m = cli.parse_args([
+        "--method", "R0M", "--data-root", ".", "--clip-checkpoint", "RN50",
+        "--source", "Art", "--teacher-graph", "ratio_gate", "--entropy-ratio", "1.5",
+    ])
+    assert runner._method_label(args_r0m) == "R0M"
+
+    with pytest.raises(ValueError, match="entropy_ratio"):
+        TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="ratio_gate", entropy_ratio=0.9)
+    with pytest.raises(ValueError, match="asym_alpha"):
+        TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="soft_asym", asym_alpha=-0.1)

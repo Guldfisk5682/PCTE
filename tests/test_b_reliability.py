@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -305,3 +307,105 @@ def test_teacher_graph_e2h_and_entropy_gate_block_hard_to_easy_contamination():
     assert reg_gate.references("easy") == ["mid"]
     assert reg_gate.references("mid") == ["easy"]
     assert reg_gate.references("hard") == ["easy", "mid"]
+
+
+def test_teacher_graph_ratio_gate_scale_invariance_and_zero_entropy():
+    text = F.normalize(torch.eye(3, 5), dim=-1)
+    order = ("easy", "mid", "hard")
+    entropies = {"easy": 0.20, "mid": 0.27, "hard": 0.55}
+
+    reg = TeacherRegistry(
+        order, 3, 5, teacher_graph="ratio_gate", order=order, entropies=entropies, entropy_ratio=1.5
+    )
+    for d in order:
+        reg.commit(snapshot(d, text))
+    assert reg.references("easy") == ["mid"]
+    assert reg.references("mid") == ["easy"]
+    assert reg.references("hard") == ["easy", "mid"]
+
+    # Scaling all entropies by 5.0 leaves the ratio-gated graph identical.
+    scaled = {k: v * 5.0 for k, v in entropies.items()}
+    reg_scaled = TeacherRegistry(
+        order, 3, 5, teacher_graph="ratio_gate", order=order, entropies=scaled, entropy_ratio=1.5
+    )
+    for d in order:
+        reg_scaled.commit(snapshot(d, text))
+    for student in order:
+        assert reg_scaled.references(student) == reg.references(student)
+
+    # Zero-entropy guard: equal zero entropies can teach, positive hard domain is blocked.
+    zero_ent = {"easy": 0.0, "mid": 0.0, "hard": 0.1}
+    reg_zero = TeacherRegistry(
+        order, 3, 5, teacher_graph="ratio_gate", order=order, entropies=zero_ent, entropy_ratio=1.5
+    )
+    for d in order:
+        reg_zero.commit(snapshot(d, text))
+    assert reg_zero.references("easy") == ["mid"]
+    assert reg_zero.references("mid") == ["easy"]
+    assert reg_zero.references("hard") == ["easy", "mid"]
+
+
+def test_teacher_graph_soft_asym_weights_scale_invariance_and_limits():
+    raw = cache().z_pre
+    text = F.normalize(torch.eye(3, 5), dim=-1)
+    base = F.normalize(torch.tensor([[1.0, 0.2, 0.0, 0.0, 0.0],
+                                     [0.0, 1.0, 0.2, 0.0, 0.0],
+                                     [0.0, 0.0, 1.0, 0.2, 0.0]]), dim=-1)
+    source = F.normalize(torch.tensor([[0.8, 0.4, 0.0, 0.0, 0.0],
+                                       [0.0, 0.8, 0.4, 0.0, 0.0],
+                                       [0.0, 0.0, 0.8, 0.4, 0.0]]), dim=-1)
+    t_mid = F.normalize(torch.tensor([[0.5, 0.0, 0.5, 0.0, 0.0],
+                                      [0.0, 0.5, 0.0, 0.5, 0.0],
+                                      [0.5, 0.0, 0.0, 0.5, 0.0]]), dim=-1)
+    t_hard = F.normalize(torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.2],
+                                       [0.2, 0.0, 0.0, 0.0, 1.0],
+                                       [1.0, 0.2, 0.0, 0.0, 0.0]]), dim=-1)
+    order = ("easy", "mid", "hard")
+    entropies = {"easy": 0.20, "mid": 0.27, "hard": 0.55}
+    scale = torch.tensor(3.0)
+    source_bank = SourceCentroidBank(3, 5)
+    source_bank.update(raw, torch.arange(3))
+
+    def populate(reg):
+        reg.commit(snapshot("easy", text), build_from_predictions(cache("easy"), torch.arange(3), torch.ones(3), 3, "easy:1", 1))
+        reg.commit(snapshot("mid", t_mid), build_from_predictions(cache("mid"), torch.arange(3), torch.ones(3), 3, "mid:1", 1))
+        reg.commit(snapshot("hard", t_hard), build_from_predictions(cache("hard"), torch.arange(3), torch.ones(3), 3, "hard:1", 1))
+
+    # 1) asym_alpha=0.0 matches full uniform ensemble_spl exactly.
+    reg_full = TeacherRegistry(order, 3, 5, teacher_graph="full", order=order, entropies=entropies)
+    reg_zero = TeacherRegistry(order, 3, 5, teacher_graph="soft_asym", order=order, entropies=entropies, asym_alpha=0.0)
+    populate(reg_full)
+    populate(reg_zero)
+    p_full, _ = ensemble_spl(raw, base, source, scale, source_bank, reg_full, "easy", "uniform")
+    p_zero, _ = ensemble_spl(raw, base, source, scale, source_bank, reg_zero, "easy", "uniform")
+    torch.testing.assert_close(p_zero, p_full, rtol=0, atol=1e-6)
+
+    # 2) asym_alpha=3.0 gives exact analytical weights and is invariant to uniform entropy scaling.
+    reg_sa = TeacherRegistry(order, 3, 5, teacher_graph="soft_asym", order=order, entropies=entropies, asym_alpha=3.0)
+    populate(reg_sa)
+
+    w_hard = reg_sa.teacher_weights("hard", reg_sa.references("hard"))
+    torch.testing.assert_close(w_hard, torch.full((3,), 1.0 / 3.0))
+
+    raw_expected = torch.tensor([
+        1.0,
+        math.exp(-3.0 * (0.27 / 0.20 - 1.0)),
+        math.exp(-3.0 * (0.55 / 0.20 - 1.0)),
+    ])
+    expected_w = raw_expected / raw_expected.sum()
+    p_sa, info_sa = ensemble_spl(raw, base, source, scale, source_bank, reg_sa, "easy", "uniform")
+    assert not p_sa.requires_grad
+    assert info_sa["domains"] == ["Source", "mid", "hard"]
+    torch.testing.assert_close(info_sa["weights"][:, :, 0], expected_w.unsqueeze(0).expand(len(raw), -1))
+
+    scaled = {k: v * 4.0 for k, v in entropies.items()}
+    reg_sa_scaled = TeacherRegistry(order, 3, 5, teacher_graph="soft_asym", order=order, entropies=scaled, asym_alpha=3.0)
+    populate(reg_sa_scaled)
+    p_sa_scaled, info_sa_scaled = ensemble_spl(raw, base, source, scale, source_bank, reg_sa_scaled, "easy", "uniform")
+    torch.testing.assert_close(p_sa_scaled, p_sa, rtol=0, atol=1e-6)
+    torch.testing.assert_close(info_sa_scaled["weights"], info_sa["weights"], rtol=0, atol=1e-6)
+
+    # 3) soft_asym also integrates cleanly in distance mode.
+    p_dist, info_dist = ensemble_spl(raw, base, source, scale, source_bank, reg_sa, "easy", "distance", beta=1.0)
+    assert torch.isfinite(p_dist).all()
+    torch.testing.assert_close(info_dist["weights"].sum(1), torch.ones(len(raw), 3))

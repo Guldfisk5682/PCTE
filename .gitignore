@@ -22,3 +22,6 @@ runs/
 .env
 .env.*
 !.env.example
+
+# Local ignored research notes
+.codex/README_*.md
