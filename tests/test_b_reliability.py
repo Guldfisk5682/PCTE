@@ -409,3 +409,60 @@ def test_teacher_graph_soft_asym_weights_scale_invariance_and_limits():
     p_dist, info_dist = ensemble_spl(raw, base, source, scale, source_bank, reg_sa, "easy", "distance", beta=1.0)
     assert torch.isfinite(p_dist).all()
     torch.testing.assert_close(info_dist["weights"].sum(1), torch.ones(len(raw), 3))
+
+
+def test_teacher_graph_gated_asym_quality_gate_and_weights():
+    raw = cache().z_pre
+    text = F.normalize(torch.eye(3, 5), dim=-1)
+    # 126 classes -> ln(126) ≈ 4.836, threshold H_j / ln(126) <= 0.20 => H_j <= 0.967
+    # clean_a (0.49), clean_b (0.55): clean twin peers (ratio 1.12 <= 1.5, norm_h 0.114 <= 0.20) -> mutual
+    # weak_a (1.15), weak_b (1.27): weak peers (ratio 1.10 <= 1.5, but norm_h > 0.23 > 0.20) -> forward-only!
+    order = ("clean_a", "clean_b", "weak_a", "weak_b")
+    entropies = {"clean_a": 0.49, "clean_b": 0.55, "weak_a": 1.15, "weak_b": 1.27}
+    reg = TeacherRegistry(
+        order, 126, 5, teacher_graph="gated_asym", order=order, entropies=entropies,
+        entropy_ratio=1.5, asym_alpha=3.0, max_norm_entropy=0.20,
+    )
+    for d in order:
+        reg.commit(snapshot(d, text))
+
+    # clean_b can teach clean_a (clean twin peer), while weak_a/weak_b are blocked by both ratio and norm_h.
+    assert reg.references("clean_a") == ["clean_b"]
+    # weak_b cannot teach weak_a despite ratio 1.10 <= 1.5 because norm_h(weak_b) > 0.20.
+    assert reg.references("weak_a") == ["clean_a", "clean_b"]
+    # Forward E2H edges always survive for weak_b even though weak_a has norm_h > 0.20.
+    assert reg.references("weak_b") == ["clean_a", "clean_b", "weak_a"]
+
+    # Reverse peer clean_b -> clean_a uses exp(-3.0 * (0.55 / 0.49 - 1.0)).
+    w_clean_a = reg.teacher_weights("clean_a", reg.references("clean_a"))
+    expected_rev = math.exp(-3.0 * (0.55 / 0.49 - 1.0))
+    expected_w = torch.tensor([1.0, expected_rev])
+    expected_w = expected_w / expected_w.sum()
+    torch.testing.assert_close(w_clean_a, expected_w)
+
+    # Large-ratio peer (> 1.5) is blocked even when norm_h <= 0.20 (e.g., Office-31 DSLR=0.31, Amazon=0.51).
+    o31_order = ("Webcam", "Amazon")
+    o31_ent = {"Webcam": 0.31, "Amazon": 0.51}  # K=31 => norm_h(Amazon)=0.148 <= 0.20, but ratio=1.645 > 1.5
+    reg_o31 = TeacherRegistry(
+        o31_order, 31, 5, teacher_graph="gated_asym", order=o31_order, entropies=o31_ent,
+        entropy_ratio=1.5, asym_alpha=3.0, max_norm_entropy=0.20,
+    )
+    for d in o31_order:
+        reg_o31.commit(snapshot(d, text))
+    assert reg_o31.references("Webcam") == []
+    assert reg_o31.references("Amazon") == ["Webcam"]
+
+    # ensemble_spl integrates cleanly with gated_asym on 3-class fixture (adjust K=126 registry is shapes-only, test 3-class here).
+    reg_3 = TeacherRegistry(
+        ("easy", "mid", "hard"), 3, 5, teacher_graph="gated_asym",
+        order=("easy", "mid", "hard"), entropies={"easy": 0.15, "mid": 0.20, "hard": 0.55},
+        entropy_ratio=1.5, asym_alpha=3.0, max_norm_entropy=0.20,
+    )
+    base = F.normalize(torch.eye(3, 5), dim=-1)
+    source_bank = SourceCentroidBank(3, 5)
+    source_bank.update(raw, torch.arange(3))
+    for d in ("easy", "mid", "hard"):
+        reg_3.commit(snapshot(d, text), build_from_predictions(cache(d), torch.arange(3), torch.ones(3), 3, f"{d}:1", 1))
+    p_ga, info_ga = ensemble_spl(raw, base, text, torch.tensor(3.0), source_bank, reg_3, "easy", "uniform")
+    assert info_ga["domains"] == ["Source", "mid"]
+    torch.testing.assert_close(info_ga["weights"].sum(1), torch.ones(len(raw), 3))

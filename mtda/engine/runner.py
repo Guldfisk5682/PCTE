@@ -171,6 +171,10 @@ def _method_label(args):
         if graph == "soft_asym":
             alpha = getattr(args, "asym_alpha", 3.0)
             return f"{args.method}_sa{alpha:g}"
+        if graph == "gated_asym":
+            alpha = getattr(args, "asym_alpha", 3.0)
+            tau = getattr(args, "max_norm_entropy", 0.2)
+            return f"{args.method}_ga{alpha:g}_h{tau:g}"
         return f"{args.method}_{graph}"
     return args.method
 
@@ -605,6 +609,7 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
     entropy_margin = getattr(args, "entropy_margin", 0.1)
     entropy_ratio = getattr(args, "entropy_ratio", 1.5)
     asym_alpha = getattr(args, "asym_alpha", 3.0)
+    max_norm_entropy = getattr(args, "max_norm_entropy", 0.2)
     order_entropies = {d: s["mean_entropy"] for d, s in order["statistics"].items()}
     registry = TeacherRegistry(
         targets,
@@ -617,6 +622,7 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
         entropy_margin=entropy_margin,
         entropy_ratio=entropy_ratio,
         asym_alpha=asym_alpha,
+        max_norm_entropy=max_norm_entropy,
     )
     branches = BranchOptimizers(model, args.steps, args.learning_rate)
 
@@ -626,7 +632,8 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
         "teacher_graph": teacher_graph,
         "entropy_margin": entropy_margin if teacher_graph == "entropy_gate" else None,
         "entropy_ratio": entropy_ratio if teacher_graph == "ratio_gate" else None,
-        "asym_alpha": asym_alpha if teacher_graph == "soft_asym" else None,
+        "asym_alpha": asym_alpha if teacher_graph in ("soft_asym", "gated_asym") else None,
+        "max_norm_entropy": max_norm_entropy if teacher_graph == "gated_asym" else None,
         "dataset": resolved.name,
         "layout": resolved.layout,
         "backbone": backbone,
@@ -761,7 +768,7 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
             torch.save({**envelope(step, event, domain), "snapshot": snapshot.state_dict(), "prediction": own},
                        root / "teacher_snapshots" / f"{step:06d}_{event}_{domain.replace(' ', '_')}.pt")
         registry.commit(snapshot, candidate)
-        if teacher_graph == "soft_asym":
+        if teacher_graph in ("soft_asym", "gated_asym"):
             record["teacher_weights_for_each_target"] = {
                 d: {
                     dom: float(w)

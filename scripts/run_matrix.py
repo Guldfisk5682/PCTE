@@ -63,15 +63,17 @@ def main():
     cli.add_argument("--entropy-margin", type=float, default=0.1)
     cli.add_argument("--entropy-ratio", type=float, default=1.5)
     cli.add_argument("--asym-alpha", type=float, default=3.0)
+    cli.add_argument("--max-norm-entropy", type=float, default=0.2)
     cli.add_argument("--eval-every", type=int, default=None)
+    cli.add_argument("--save-diagnostics", action="store_true")
     cli.add_argument("--resume-failed", action="store_true")
     cli.add_argument("--dry-run", action="store_true")
     args = cli.parse_args()
 
     if len(set(args.devices)) != len(args.devices) or len(set(args.seeds)) != len(args.seeds):
         cli.error("devices and seeds must be unique")
-    if args.entropy_margin < 0 or args.entropy_ratio < 1.0 or args.asym_alpha < 0:
-        cli.error("invalid entropy gate margin, ratio, or asym alpha")
+    if args.entropy_margin < 0 or args.entropy_ratio < 1.0 or args.asym_alpha < 0 or not 0.0 < args.max_norm_entropy <= 1.0:
+        cli.error("invalid entropy gate margin, ratio, asym alpha, or max norm entropy")
     if args.eval_every is not None and args.eval_every < 0:
         cli.error("--eval-every cannot be negative")
 
@@ -105,6 +107,7 @@ def main():
         "--entropy-margin", str(args.entropy_margin),
         "--entropy-ratio", str(args.entropy_ratio),
         "--asym-alpha", str(args.asym_alpha),
+        "--max-norm-entropy", str(args.max_norm_entropy),
     ]
     if args.list_dir:
         common += ["--list-dir", args.list_dir]
@@ -114,6 +117,8 @@ def main():
         common += ["--order-teacher-root", args.order_teacher_root]
     if args.eval_every is not None:
         common += ["--eval-every", str(args.eval_every)]
+    if args.save_diagnostics:
+        common += ["--save-diagnostics"]
 
     # Precompute frozen visual feature caches once up front
     if any(m not in COMPETITOR_METHODS for m in args.methods):
@@ -146,6 +151,7 @@ def main():
             entropy_margin=args.entropy_margin,
             entropy_ratio=args.entropy_ratio,
             asym_alpha=args.asym_alpha,
+            max_norm_entropy=args.max_norm_entropy,
         ))
         key = f"{label}/{source}" + (f"->{target}" if target else "") + f"/seed_{seed}"
         device = devices.get()

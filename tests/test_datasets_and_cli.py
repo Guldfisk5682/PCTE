@@ -1,4 +1,5 @@
 import json
+import sys
 from types import SimpleNamespace
 
 from PIL import Image
@@ -12,6 +13,7 @@ from mtda.engine import TeacherRegistry, runner
 from mtda.models import infer_clip_backbone
 from scripts.run_matrix import build_jobs
 from scripts.summarize import summarize
+import train
 from train import build_parser
 
 
@@ -260,7 +262,7 @@ def test_matrix_jobs_and_unified_summarizer(tmp_path):
     assert macro_all["zero_shot"] == pytest.approx(65.0)
 
 
-def test_scale_free_teacher_graph_cli_labels_and_validation():
+def test_scale_free_teacher_graph_cli_labels_and_validation(monkeypatch):
     cli = build_parser()
     args_rg = cli.parse_args([
         "--method", "R4", "--data-root", ".", "--clip-checkpoint", "RN50",
@@ -280,7 +282,25 @@ def test_scale_free_teacher_graph_cli_labels_and_validation():
     ])
     assert runner._method_label(args_r0m) == "R0M"
 
+    args_ga = cli.parse_args([
+        "--method", "R4", "--data-root", ".", "--clip-checkpoint", "RN50",
+        "--source", "Art", "--teacher-graph", "gated_asym",
+        "--entropy-ratio", "1.5", "--asym-alpha", "3.0", "--max-norm-entropy", "0.2",
+    ])
+    assert runner._method_label(args_ga) == "R4_ga3_h0.2"
+
     with pytest.raises(ValueError, match="entropy_ratio"):
         TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="ratio_gate", entropy_ratio=0.9)
     with pytest.raises(ValueError, match="asym_alpha"):
         TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="soft_asym", asym_alpha=-0.1)
+    with pytest.raises(ValueError, match="max_norm_entropy"):
+        TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="gated_asym", max_norm_entropy=0.0)
+    with pytest.raises(ValueError, match="max_norm_entropy"):
+        TeacherRegistry(("t1", "t2"), 3, 5, teacher_graph="gated_asym", max_norm_entropy=1.2)
+    for bad in ("0.0", "1.2"):
+        monkeypatch.setattr(sys, "argv", [
+            "train.py", "--method", "R4", "--data-root", ".", "--clip-checkpoint", "RN50",
+            "--source", "Art", "--teacher-graph", "gated_asym", "--max-norm-entropy", bad,
+        ])
+        with pytest.raises(SystemExit):
+            train.main()

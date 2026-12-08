@@ -34,10 +34,11 @@ def build_parser():
     cli.add_argument("--beta", type=float, default=10.0)
     cli.add_argument("--refresh-interval", type=int, default=200)
     cli.add_argument("--admission-fractions", nargs="+", type=float, help="progressive admission fractions (auto-spaced by target count if omitted)")
-    cli.add_argument("--teacher-graph", choices=TEACHER_GRAPHS, default="full", help="cross-target teacher topology: full (bidirectional), e2h (strict unidirectional), entropy_gate, ratio_gate, or soft_asym")
+    cli.add_argument("--teacher-graph", choices=TEACHER_GRAPHS, default="full", help="cross-target teacher topology: full (bidirectional), e2h (strict unidirectional), entropy_gate, ratio_gate, soft_asym, or gated_asym")
     cli.add_argument("--entropy-margin", type=float, default=0.1, help="max H(teacher)-H(student) tolerance for --teacher-graph entropy_gate")
-    cli.add_argument("--entropy-ratio", type=float, default=1.5, help="max H(teacher)/H(student) ratio for --teacher-graph ratio_gate (>= 1.0)")
-    cli.add_argument("--asym-alpha", type=float, default=3.0, help="exponential attenuation rate for --teacher-graph soft_asym (>= 0)")
+    cli.add_argument("--entropy-ratio", type=float, default=1.5, help="max H(teacher)/H(student) ratio for --teacher-graph ratio_gate / gated_asym (>= 1.0)")
+    cli.add_argument("--asym-alpha", type=float, default=3.0, help="exponential attenuation rate for --teacher-graph soft_asym / gated_asym (>= 0)")
+    cli.add_argument("--max-norm-entropy", type=float, default=0.2, help="max H(teacher)/ln(K) threshold for reverse peers in --teacher-graph gated_asym ((0, 1])")
     cli.add_argument("--target-order", nargs="+", help="manual target difficulty order")
     cli.add_argument("--order-mode", choices=["auto", "zero_shot"], default="auto")
     cli.add_argument("--order-file", help="optional cached E2H order JSON path")
@@ -88,9 +89,10 @@ def main():
         or args.entropy_margin < 0
         or args.entropy_ratio < 1.0
         or args.asym_alpha < 0
+        or not 0.0 < args.max_norm_entropy <= 1.0
         or not 0 < args.threshold <= 1
     ):
-        cli.error("invalid learning rate, loss scale, beta, entropy gate/ratio/alpha, or threshold")
+        cli.error("invalid learning rate, loss scale, beta, entropy gate/ratio/alpha/norm-entropy, or threshold")
     if args.stop_after is not None and args.stop_after < 1:
         cli.error("--stop-after must be positive")
 
