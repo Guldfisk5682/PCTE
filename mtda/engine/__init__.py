@@ -2,7 +2,7 @@ from .diagnostics import bank_diagnostics, full_inference, prediction_statistics
 from .evaluate import accuracy, evaluate_targets
 from .runner import ALL_METHODS, run_experiment
 from .schedule import MODES, SEQUENTIAL, VARIANTS, BudgetSchedule, default_admission_fractions, difficulty_order
-from .spl import compute_spl_soft_targets, soft_cross_entropy
+from .spl import compute_spl_soft_targets, exact_emd2, soft_cross_entropy
 from .teachers import (
     FUSION_MODES,
     TEACHER_GRAPHS,
@@ -16,7 +16,7 @@ from .teachers import (
     rebuild_target_bank,
     weight_diagnostics,
 )
-from .training import BranchOptimizers, controlled_step, freeze_target, source_parameters, source_step, train_step
+from .training import BranchOptimizers, controlled_step, crpl_step, freeze_target, source_parameters, source_step, train_step
 
 __all__ = [
     "ALL_METHODS",
@@ -36,10 +36,12 @@ __all__ = [
     "build_from_predictions",
     "compute_spl_soft_targets",
     "controlled_step",
+    "crpl_step",
     "default_admission_fractions",
     "difficulty_order",
     "ensemble_spl",
     "evaluate_targets",
+    "exact_emd2",
     "freeze_target",
     "full_inference",
     "predict_cache",

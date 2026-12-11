@@ -64,6 +64,9 @@ def main():
     cli.add_argument("--entropy-ratio", type=float, default=1.5)
     cli.add_argument("--asym-alpha", type=float, default=3.0)
     cli.add_argument("--max-norm-entropy", type=float, default=0.2)
+    cli.add_argument("--ot-weight", type=float, default=0.5)
+    cli.add_argument("--damp-tau", type=float, default=0.6)
+    cli.add_argument("--damp-u", type=float, default=1.0)
     cli.add_argument("--eval-every", type=int, default=None)
     cli.add_argument("--save-diagnostics", action="store_true")
     cli.add_argument("--resume-failed", action="store_true")
@@ -72,8 +75,16 @@ def main():
 
     if len(set(args.devices)) != len(args.devices) or len(set(args.seeds)) != len(args.seeds):
         cli.error("devices and seeds must be unique")
-    if args.entropy_margin < 0 or args.entropy_ratio < 1.0 or args.asym_alpha < 0 or not 0.0 < args.max_norm_entropy <= 1.0:
-        cli.error("invalid entropy gate margin, ratio, asym alpha, or max norm entropy")
+    if (
+        args.entropy_margin < 0
+        or args.entropy_ratio < 1.0
+        or args.asym_alpha < 0
+        or not 0.0 < args.max_norm_entropy <= 1.0
+        or args.ot_weight < 0
+        or args.damp_u < 0
+        or not 0.0 < args.damp_tau <= 1.0
+    ):
+        cli.error("invalid entropy gate/ratio/alpha/norm-entropy or OT/DAMP hyperparameter")
     if args.eval_every is not None and args.eval_every < 0:
         cli.error("--eval-every cannot be negative")
 
@@ -108,6 +119,9 @@ def main():
         "--entropy-ratio", str(args.entropy_ratio),
         "--asym-alpha", str(args.asym_alpha),
         "--max-norm-entropy", str(args.max_norm_entropy),
+        "--ot-weight", str(args.ot_weight),
+        "--damp-tau", str(args.damp_tau),
+        "--damp-u", str(args.damp_u),
     ]
     if args.list_dir:
         common += ["--list-dir", args.list_dir]

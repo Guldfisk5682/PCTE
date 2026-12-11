@@ -22,9 +22,17 @@ from .teachers import (
     predict_cache,
     rebuild_target_bank,
 )
-from .training import BranchOptimizers, controlled_step, freeze_target, source_parameters, source_step, train_step
+from .training import (
+    BranchOptimizers,
+    controlled_step,
+    crpl_step,
+    freeze_target,
+    source_parameters,
+    source_step,
+    train_step,
+)
 
-ALL_METHODS = ("zero_shot", "source_only", "A", "B", "C", *VARIANTS)
+ALL_METHODS = ("zero_shot", "source_only", "A", "B", "C", "CRPL", *VARIANTS)
 
 SPL_HISTORY_FIELDS = [
     "step",
@@ -320,7 +328,7 @@ def run_experiment(args):
         raise FileExistsError(f"existing run requires --resume: {root}")
 
     base_tokens = clip.tokenize([f"A photo of a {name.replace('_', ' ')}" for name in names]).to(args.device)
-    prompt_variant = "B" if args.method in VARIANTS else ("A" if args.method in ("source_only", "zero_shot") else args.method)
+    prompt_variant = "B" if args.method in VARIANTS else ("A" if args.method in ("source_only", "zero_shot", "CRPL") else args.method)
     prompts = MTDAPromptGenerator(
         names, clip_model, clip.tokenize, source, targets, prompt_variant, args.seed, args.m1, args.m2
     ).to(args.device)
@@ -352,8 +360,8 @@ def run_experiment(args):
     if args.method == "source_only":
         return _run_source_only(args, resolved, caches, model, clip_model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root)
 
-    # 3) SPL Baselines (A / B / C)
-    if args.method in ("A", "B", "C"):
+    # 3) SPL Baselines (A / B / C) and CRPL (CVPR 2025)
+    if args.method in ("A", "B", "C", "CRPL"):
         return _run_spl_baseline(args, resolved, caches, model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root)
 
     # 4) PCTE & Controlled Variants (R0M, R1..R6)
@@ -490,6 +498,7 @@ def _run_spl_baseline(args, resolved, caches, model, preprocess, backbone, check
         "m2": args.m2,
         "learning_rate": args.learning_rate,
         "lambda_target": args.lambda_target,
+        **({"ot_weight": getattr(args, "ot_weight", 0.5)} if args.method == "CRPL" else {}),
         "optimizer": "AdamW",
         "weight_decay": 0.01,
         "scheduler": "cosine_per_update",
@@ -535,10 +544,17 @@ def _run_spl_baseline(args, resolved, caches, model, preprocess, backbone, check
         if handle.tell() == 0:
             writer.writeheader()
         for step in range(start_step + 1, stop + 1):
-            stats = train_step(
-                model, bank, optimizer, streams[source].next_batch(),
-                {d: streams[d].next_batch() for d in targets}, args.lambda_target,
-            )
+            target_batch_dict = {d: streams[d].next_batch() for d in targets}
+            if args.method == "CRPL":
+                stats = crpl_step(
+                    model, bank, optimizer, streams[source].next_batch(),
+                    target_batch_dict, args.lambda_target, getattr(args, "ot_weight", 0.5),
+                )
+            else:
+                stats = train_step(
+                    model, bank, optimizer, streams[source].next_batch(),
+                    target_batch_dict, args.lambda_target,
+                )
             scheduler.step()
             elapsed = prior_elapsed + time.monotonic() - started
             writer.writerow({
@@ -555,8 +571,13 @@ def _run_spl_baseline(args, resolved, caches, model, preprocess, backbone, check
                 "target_losses": json.dumps(stats["target_losses"]),
             })
             if step == 1 or step % args.log_every == 0 or step == stop:
-                print(json.dumps({"event": "progress", "method": args.method, "source": source,
-                                  "step": step, "total_steps": args.steps, "loss": stats["loss"], "elapsed_seconds": elapsed}), flush=True)
+                log_payload = {
+                    "event": "progress", "method": args.method, "source": source,
+                    "step": step, "total_steps": args.steps, "loss": stats["loss"], "elapsed_seconds": elapsed,
+                }
+                if "ot_loss" in stats:
+                    log_payload["ot_loss"] = stats["ot_loss"]
+                print(json.dumps(log_payload), flush=True)
             if step % args.checkpoint_every == 0 or step == stop:
                 save_checkpoint(root / "last.pt", {
                     "prompts": model.prompts.state_dict(), "bank": bank.state_dict(),

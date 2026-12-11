@@ -30,6 +30,11 @@ def build_parser():
     cli.add_argument("--m2", type=int, default=16)
     cli.add_argument("--learning-rate", type=float, default=0.003)
     cli.add_argument("--lambda-target", type=float, default=0.5)
+    cli.add_argument("--ot-weight", type=float, default=0.5, help="OT clustering weight for --method CRPL (>= 0)")
+    cli.add_argument("--damp-tau", type=float, default=0.6, help="pseudo-label confidence threshold for DAMP/CMKUDA")
+    cli.add_argument("--damp-u", type=float, default=1.0, help="unsupervised pseudo-label weight for DAMP/CMKUDA")
+    cli.add_argument("--damp-n-ctx", type=int, default=32, help="prompt context tokens for DAMP/CMKUDA")
+    cli.add_argument("--damp-decoder-layers", type=int, default=6, help="ContextDecoder transformer layers for DAMP/CMKUDA")
     cli.add_argument("--threshold", type=float, default=0.7)
     cli.add_argument("--beta", type=float, default=10.0)
     cli.add_argument("--refresh-interval", type=int, default=200)
@@ -76,6 +81,7 @@ def main():
     positive_ints = (
         "steps", "batch_size", "m1", "m2", "refresh_interval", "cpu_threads",
         "feature_batch_size", "eval_batch_size", "log_every", "checkpoint_every", "text_microbatch",
+        "damp_n_ctx", "damp_decoder_layers",
     )
     for name in positive_ints:
         if getattr(args, name) < 1:
@@ -85,6 +91,9 @@ def main():
     if (
         args.learning_rate <= 0
         or args.lambda_target < 0
+        or args.ot_weight < 0
+        or args.damp_u < 0
+        or not 0.0 < args.damp_tau <= 1.0
         or args.beta < 0
         or args.entropy_margin < 0
         or args.entropy_ratio < 1.0
@@ -92,7 +101,7 @@ def main():
         or not 0.0 < args.max_norm_entropy <= 1.0
         or not 0 < args.threshold <= 1
     ):
-        cli.error("invalid learning rate, loss scale, beta, entropy gate/ratio/alpha/norm-entropy, or threshold")
+        cli.error("invalid learning rate, loss scale, OT/DAMP setting, beta, entropy gate/ratio/alpha/norm-entropy, or threshold")
     if args.stop_after is not None and args.stop_after < 1:
         cli.error("--stop-after must be positive")
 

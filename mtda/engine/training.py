@@ -4,7 +4,7 @@ import torch
 from torch.nn import functional as F
 
 from .diagnostics import prediction_statistics
-from .spl import compute_spl_soft_targets, soft_cross_entropy
+from .spl import compute_spl_soft_targets, exact_emd2, soft_cross_entropy
 from .teachers import ensemble_spl, weight_diagnostics
 
 
@@ -124,6 +124,62 @@ def train_step(model, bank, optimizer, source_batch, target_batches, lambda_targ
         "source_loss": float(source_loss.detach()),
         "target_loss": mean_target,
         "loss": float(source_loss.detach()) + lambda_target * mean_target,
+        "confidence": sum(confidences) / len(confidences),
+        "target_losses": losses,
+        **bank.diagnostics(),
+    }
+
+
+def crpl_step(model, bank, optimizer, source_batch, target_batches, lambda_target=0.5, ot_weight=0.5):
+    """CRPL update step: SPL + exact OT clustering reinforcement + OT pseudo-label CE."""
+    if set(target_batches) != set(model.prompts.targets):
+        raise ValueError("every configured target must supply exactly one batch")
+    if lambda_target < 0 or ot_weight < 0:
+        raise ValueError("lambda_target and ot_weight must be nonnegative")
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    device = model.scale.device
+    source_pre, source_labels = (tensor.to(device) for tensor in source_batch)
+    source_features = F.normalize(source_pre, dim=-1)
+    bank.update(source_pre, source_labels)
+    source_text = model.forward_source_text()
+    teacher_source = source_text.detach()
+    source_loss = F.cross_entropy(model.scale * source_features @ source_text.T, source_labels)
+    if not torch.isfinite(source_loss):
+        raise ValueError("nonfinite source loss")
+    source_loss.backward()
+
+    losses, ot_losses, confidences = {}, [], []
+    n_targets = len(target_batches)
+    for domain, raw_features in target_batches.items():
+        if not isinstance(raw_features, torch.Tensor):
+            raise TypeError("target training accepts visual features only, never labels")
+        features = F.normalize(raw_features.to(device), dim=-1)
+        probabilities = compute_spl_soft_targets(features, model.base_features, teacher_source, model.scale)
+        text = model.forward_target_text(domain)
+        cos_sim = features @ text.T
+        spl_loss = soft_cross_entropy(model.scale * cos_sim, probabilities)
+        cost_metric = 1.0 - cos_sim
+        t_ot_cost = exact_emd2(cost_metric)
+        hard_pseudo = cost_metric.detach().min(dim=1).indices
+        self_ce = F.cross_entropy(model.scale * cos_sim, hard_pseudo)
+        target_cls_loss = 0.5 * (spl_loss + self_ce)
+        domain_loss = lambda_target * target_cls_loss + ot_weight * t_ot_cost
+        if not torch.isfinite(domain_loss):
+            raise ValueError(f"nonfinite CRPL target loss: {domain}")
+        (domain_loss / n_targets).backward()
+        losses[domain] = float(target_cls_loss.detach())
+        ot_losses.append(float(t_ot_cost.detach()))
+        confidences.append(float(probabilities.max(-1).values.mean()))
+    _verify_gradients(model)
+    optimizer.step()
+    mean_target = sum(losses.values()) / n_targets
+    mean_ot = sum(ot_losses) / n_targets
+    return {
+        "source_loss": float(source_loss.detach()),
+        "target_loss": mean_target,
+        "ot_loss": mean_ot,
+        "loss": float(source_loss.detach()) + lambda_target * mean_target + ot_weight * mean_ot,
         "confidence": sum(confidences) / len(confidences),
         "target_losses": losses,
         **bank.diagnostics(),
