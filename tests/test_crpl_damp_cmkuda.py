@@ -168,6 +168,51 @@ def test_damp_and_cmkuda_losses_gradients_and_tail_eval(monkeypatch, cls):
     assert logits.shape == (1, 3)
 
 
+@pytest.mark.parametrize("cls", [DAMPMTDA, CMKUDAMTDA])
+def test_damp_and_cmkuda_backward_loss_matches_compute_loss_gradients(monkeypatch, cls):
+    monkeypatch.setattr(clip_mod, "tokenize", _fake_tokenize_factory())
+    torch.manual_seed(7)
+    clip_model = _tiny_resnet_clip()
+    kwargs = dict(
+        clip_model=clip_model,
+        clip_module=clip_mod,
+        classnames=["backpack", "bike", "calculator"],
+        source="Amazon",
+        targets=["DSLR", "Webcam"],
+        threshold=0.6,
+        u_weight=1.0,
+        n_ctx=2,
+        transformer_layers=1,
+    )
+    m_ref = cls(**kwargs)
+    m_acc = cls(**kwargs)
+    m_acc.load_trainable_state_dict(m_ref.trainable_state_dict())
+
+    src_img = torch.randn(3, 3, 64, 64)
+    tgt_imgs = {"DSLR": torch.randn(3, 3, 64, 64), "Webcam": torch.randn(2, 3, 64, 64)}
+    src_labels = torch.tensor([0, 1, 2])
+
+    src_spatial = m_ref.encode_spatial(src_img)
+    tgt_spatial = {d: m_ref.encode_spatial(img) for d, img in tgt_imgs.items()}
+
+    m_ref.eval()
+    m_acc.eval()
+    loss_ref, comps_ref = m_ref.compute_loss(src_spatial, src_labels, tgt_spatial, step=2, total_steps=4)
+    loss_ref.backward()
+
+    loss_acc, comps_acc = m_acc.backward_loss(src_spatial, src_labels, tgt_spatial, step=2, total_steps=4)
+    assert loss_acc == pytest.approx(float(loss_ref.detach()), abs=1e-5)
+    for k in comps_ref:
+        assert comps_acc[k] == pytest.approx(comps_ref[k], abs=1e-5)
+
+    for p_ref, p_acc in zip(m_ref.trainable_parameters(), m_acc.trainable_parameters()):
+        if p_ref.grad is None:
+            assert p_acc.grad is None
+        else:
+            assert p_acc.grad is not None
+            torch.testing.assert_close(p_acc.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
+
+
 def _setup_synthetic_3domain_root(tmp_path):
     data_root = tmp_path / "mini_office31"
     for domain in ("Amazon", "DSLR", "Webcam"):

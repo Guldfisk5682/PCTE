@@ -105,6 +105,7 @@ def _load_image_batch(dataset, indices, executor=None):
 def _evaluate_spatial(model, resolved_dataset, target_datasets, batch_size=128, workers=4, limit=0):
     model.eval()
     device = model.scale.device
+    spatial_bs = min(int(batch_size), 64)
     cached_text = model.encode_prompts()
     results, predictions = {}, {}
     for domain in model.targets:
@@ -114,7 +115,7 @@ def _evaluate_spatial(model, resolved_dataset, target_datasets, batch_size=128, 
             count = min(int(limit), len(ds))
             ds = Subset(ds, range(count))
             truth = truth[:count]
-        loader = DataLoader(ds, batch_size=batch_size, num_workers=workers, shuffle=False, drop_last=False)
+        loader = DataLoader(ds, batch_size=spatial_bs, num_workers=workers, shuffle=False, drop_last=False)
         outputs = []
         for images in loader:
             logits = model.predict_logits(images.to(device), cached_text=cached_text)
@@ -128,6 +129,8 @@ def _evaluate_spatial(model, resolved_dataset, target_datasets, batch_size=128, 
             "samples": len(truth),
         }
         predictions[domain] = prediction
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return results, predictions
 
 
@@ -338,7 +341,7 @@ def run_spatial_competitor(args):
         torch.save(state, temporary)
         temporary.replace(root / "last.pt")
 
-    if not step:
+    if not step and args.eval_every > 0:
         diagnose(0, "initial")
     stop = min(args.steps, args.stop_after) if args.stop_after else args.steps
     executor = ThreadPoolExecutor(max_workers=args.workers) if args.workers > 0 else None
@@ -364,22 +367,20 @@ def run_spatial_competitor(args):
                     for d, ix in indices.items()
                 }
                 model.train()
-                loss, components = model.compute_loss(
+                value, components = model.backward_loss(
                     spatial[source],
                     labels,
                     {d: spatial[d] for d in targets},
                     step=current,
                     total_steps=args.steps,
                 )
-                if not torch.isfinite(loss):
+                if not math.isfinite(value):
                     raise ValueError(f"nonfinite {args.method} training loss")
-                loss.backward()
                 if any(p.grad is not None for p in model.clip.parameters()):
                     raise AssertionError("frozen CLIP received gradients")
                 if any(p.grad is not None and not torch.isfinite(p.grad).all() for p in parameters):
                     raise ValueError(f"nonfinite {args.method} parameter gradient")
                 optimizer.step()
-                value = float(loss.detach())
                 writer.writerow(
                     {
                         "method": args.method,
@@ -650,7 +651,7 @@ def run(args):
         torch.save(state, temporary)
         temporary.replace(root / "last.pt")
 
-    if not step:
+    if not step and args.eval_every > 0:
         diagnose(0, "initial")
     stop = min(args.steps, args.stop_after) if args.stop_after else args.steps
     with (root / "history.csv").open("a", newline="", buffering=1) as handle:

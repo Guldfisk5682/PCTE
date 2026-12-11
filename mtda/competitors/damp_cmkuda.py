@@ -544,6 +544,16 @@ def _build_naive_embeddings(clip_model, tokenize, classnames, targets):
     return table
 
 
+def _propagate_proxies(outputs, proxies):
+    tensors, grads = [], []
+    for out, proxy in zip(outputs, proxies):
+        if proxy.grad is not None:
+            tensors.append(out)
+            grads.append(proxy.grad)
+    if tensors:
+        torch.autograd.backward(tensors, grads)
+
+
 class _BaseSpatialPromptMTDA(nn.Module):
     """Shared training/inference skeleton for DAMP and CMKUDA."""
 
@@ -736,6 +746,73 @@ class DAMPMTDA(_BaseSpatialPromptMTDA):
         }
         return total, components
 
+    def backward_loss(self, src_spatial, src_labels, tgt_spatial_dict, step: int, total_steps: int):
+        """Exact chain-rule per-domain backward to avoid holding all target graphs simultaneously."""
+        text_eos, text_all = self.encode_prompts()
+        te_proxy = text_eos.detach().requires_grad_(True)
+        ta_proxy = text_all.detach().requires_grad_(True)
+        cached_proxy = (te_proxy, ta_proxy)
+
+        mix_lambda = float(step - 1) / float(max(1, total_steps))
+        src_global, src_map = src_spatial
+        output_x, output_x_ind = self.forward_features(src_global, src_map, ind=True, pse=False, cached_text=cached_proxy)
+
+        loss_x = F.cross_entropy(output_x, src_labels)
+        x_ind_lbl = torch.arange(src_labels.shape[0], dtype=torch.long, device=src_labels.device)
+        loss_x_ind = 0.5 * (
+            F.cross_entropy(output_x_ind, x_ind_lbl) + F.cross_entropy(output_x_ind.t(), x_ind_lbl)
+        )
+        src_loss = loss_x + loss_x_ind
+        if not torch.isfinite(src_loss):
+            raise ValueError("nonfinite DAMP source loss")
+        src_loss_val = float(loss_x.detach())
+        src_ind_val = float(loss_x_ind.detach())
+        src_loss.backward()
+
+        n_targets = len(self.targets)
+        loss_u_vals, loss_u_ind_vals, loss_im_vals = [], [], []
+        for domain in self.targets:
+            t_global, t_map = tgt_spatial_dict[domain]
+            output_u, output_u_ind, pseudo_logits = self.forward_features(
+                t_global, t_map, target_domain=domain, ind=True, pse=True, cached_text=cached_proxy
+            )
+            pseudo_prob = (
+                F.softmax(output_u, dim=-1) * mix_lambda + F.softmax(pseudo_logits, dim=-1) * (1.0 - mix_lambda)
+            ).detach()
+            max_probs, label_p = torch.max(pseudo_prob, dim=-1)
+            mask_ge = max_probs.ge(self.threshold).float()
+            mask_lt = max_probs.lt(1.0)
+            if mask_ge.sum() == 0:
+                loss_u_t = output_u.new_tensor(0.0)
+            else:
+                loss_u_t = (F.cross_entropy(output_u, label_p, reduction="none") * mask_ge).sum() / mask_ge.sum()
+            u_ind_lbl = torch.arange(output_u.shape[0], dtype=torch.long, device=output_u.device)
+            loss_u_ind_t = 0.5 * (
+                F.cross_entropy(output_u_ind, u_ind_lbl) + F.cross_entropy(output_u_ind.t(), u_ind_lbl)
+            )
+            loss_im_t = im_loss(output_u, mask_lt)
+            tgt_loss = (self.u_weight * loss_u_t + loss_u_ind_t + loss_im_t) / n_targets
+            if not torch.isfinite(tgt_loss):
+                raise ValueError(f"nonfinite DAMP target loss: {domain}")
+            loss_u_vals.append(float(loss_u_t.detach()))
+            loss_u_ind_vals.append(float(loss_u_ind_t.detach()))
+            loss_im_vals.append(float(loss_im_t.detach()))
+            tgt_loss.backward()
+
+        _propagate_proxies((text_eos, text_all), (te_proxy, ta_proxy))
+
+        loss_u_val = sum(loss_u_vals) / n_targets
+        loss_ind_val = src_ind_val + sum(loss_u_ind_vals) / n_targets
+        loss_im_val = sum(loss_im_vals) / n_targets
+        total_val = src_loss_val + self.u_weight * loss_u_val + loss_ind_val + loss_im_val
+        components = {
+            "loss_x": src_loss_val,
+            "loss_u": loss_u_val,
+            "loss_ind": loss_ind_val,
+            "loss_im": loss_im_val,
+        }
+        return total_val, components
+
 
 class CMKUDAMTDA(_BaseSpatialPromptMTDA):
     """CMKUDA (IJCAI 2025) adapted to SS-MTDA with counterfactual disentanglement & DKM."""
@@ -885,3 +962,147 @@ class CMKUDAMTDA(_BaseSpatialPromptMTDA):
             "loss_evi": float(loss_evi.detach()),
         }
         return total, components
+
+    def backward_loss(self, src_spatial, src_labels, tgt_spatial_dict, step: int, total_steps: int):
+        """Exact chain-rule per-domain backward to bound activation memory across targets."""
+        text_eos, text_all = self.encode_prompts()
+        te_proxy = text_eos.detach().requires_grad_(True)
+        ta_proxy = text_all.detach().requires_grad_(True)
+        cached_proxy = (te_proxy, ta_proxy)
+
+        mix_lambda = float(step - 1) / float(max(1, total_steps))
+        src_global, src_map = src_spatial
+        output_x, output_x_ind, src_vis_fea, src_txt_fea, _, b_s, e_s = self.forward_features(
+            src_global, src_map, ind=True, pse=False, cached_text=cached_proxy
+        )
+
+        src_len = src_labels.shape[0]
+        loss_x = F.cross_entropy(output_x, src_labels)
+        x_ind_lbl = torch.arange(src_len, dtype=torch.long, device=src_labels.device)
+        loss_x_ind = 0.5 * (
+            F.cross_entropy(output_x_ind, x_ind_lbl) + F.cross_entropy(output_x_ind.t(), x_ind_lbl)
+        )
+        src_loss = loss_x + loss_x_ind
+        if not torch.isfinite(src_loss):
+            raise ValueError("nonfinite CMKUDA source loss")
+        loss_x_val = float(loss_x.detach())
+        loss_x_ind_val = float(loss_x_ind.detach())
+
+        sv_proxy = src_vis_fea.detach().requires_grad_(True)
+        st_proxy = src_txt_fea.detach().requires_grad_(True)
+        bs_proxy = b_s.detach().requires_grad_(True)
+        es_proxy = e_s.detach().requires_grad_(True)
+
+        n_targets = len(self.targets)
+        loss_u_vals, loss_u_ind_vals, loss_im_vals = [], [], []
+        causal_vals, unimos_vals, evi_vals = [], [], []
+        for domain in self.targets:
+            t_global, t_map = tgt_spatial_dict[domain]
+            output_u, output_u_ind, pseudo_logits, tar_vis_fea, tar_txt_fea, _, b_t, e_t = self.forward_features(
+                t_global, t_map, target_domain=domain, ind=True, pse=True, cached_text=cached_proxy
+            )
+            tar_len = output_u.shape[0]
+            pseudo_prob = (
+                F.softmax(output_u, dim=-1) * mix_lambda + F.softmax(pseudo_logits, dim=-1) * (1.0 - mix_lambda)
+            ).detach()
+            max_probs, label_p = torch.max(pseudo_prob, dim=-1)
+            mask_ge = max_probs.ge(self.threshold).float()
+            mask_lt = max_probs.lt(1.0)
+            if mask_ge.sum() == 0:
+                loss_u_t = output_u.new_tensor(0.0)
+            else:
+                loss_u_t = (F.cross_entropy(output_u, label_p, reduction="none") * mask_ge).sum() / mask_ge.sum()
+            u_ind_lbl = torch.arange(tar_len, dtype=torch.long, device=output_u.device)
+            loss_u_ind_t = 0.5 * (
+                F.cross_entropy(output_u_ind, u_ind_lbl) + F.cross_entropy(output_u_ind.t(), u_ind_lbl)
+            )
+            loss_im_t = im_loss(output_u, mask_lt)
+
+            min_b = min(src_len, tar_len)
+            fs_ori = bs_proxy[:min_b] + es_proxy[:min_b]
+            ft_ori = b_t[:min_b] + e_t[:min_b]
+            fs_rec = bs_proxy[:min_b] + e_t[:min_b]
+            ft_rec = b_t[:min_b] + es_proxy[:min_b]
+            f_ori = torch.cat([fs_ori, ft_ori], dim=0)
+            f_rec = torch.cat([ft_rec, fs_rec], dim=0)
+            dom_labels = torch.cat(
+                [torch.zeros(min_b, 1, device=f_ori.device), torch.ones(min_b, 1, device=f_ori.device)], dim=0
+            )
+            causal_t = 2.0 * (
+                F.binary_cross_entropy_with_logits(self.domain_discriminator(f_ori), dom_labels)
+                + F.binary_cross_entropy_with_logits(self.domain_discriminator(f_rec), dom_labels)
+            )
+
+            vis_fea = torch.cat([sv_proxy, tar_vis_fea], dim=0)
+            bottleneck_fea = self.prompt_learner.bottleneck(vis_fea)
+            vis_out = self.prompt_learner.clf(bottleneck_fea)
+            src_vis_out, tar_vis_out = vis_out[:src_len], vis_out[src_len:]
+            clf_l = self.prompt_learner.weight(tar_vis_fea).mean()
+            ens_tar_vis_out = clf_l * tar_vis_out + (1.0 - clf_l) * output_u
+
+            alpha = self.prompt_learner.evidence(bottleneck_fea) + 1.0
+            loss_evi_t = evidential_ce_loss(src_labels, alpha[:src_len], self.n_cls) + evidential_ce_loss(
+                label_p, alpha[src_len:], self.n_cls
+            )
+
+            vis_celoss_t = F.cross_entropy(src_vis_out, src_labels) + F.cross_entropy(ens_tar_vis_out, label_p)
+            src_sep = (st_proxy * sv_proxy).sum(dim=-1).pow(2).sum()
+            tar_sep = (tar_txt_fea * tar_vis_fea).sum(dim=-1).pow(2).sum()
+            sep_loss_t = 0.01 * (src_sep + tar_sep)
+            unimos_t = vis_celoss_t + sep_loss_t + im_loss(ens_tar_vis_out, mask_lt)
+
+            pair_loss = (
+                self.u_weight * loss_u_t + loss_u_ind_t + loss_im_t + causal_t + unimos_t + loss_evi_t
+            ) / n_targets
+            if not torch.isfinite(pair_loss):
+                raise ValueError(f"nonfinite CMKUDA target loss: {domain}")
+
+            loss_u_vals.append(float(loss_u_t.detach()))
+            loss_u_ind_vals.append(float(loss_u_ind_t.detach()))
+            loss_im_vals.append(float(loss_im_t.detach()))
+            causal_vals.append(float(causal_t.detach()))
+            unimos_vals.append(float(unimos_t.detach()))
+            evi_vals.append(float(loss_evi_t.detach()))
+            pair_loss.backward()
+
+        torch.autograd.backward(
+            [
+                src_loss,
+                *(
+                    t
+                    for t, p in zip((src_vis_fea, src_txt_fea, b_s, e_s), (sv_proxy, st_proxy, bs_proxy, es_proxy))
+                    if p.grad is not None
+                ),
+            ],
+            [
+                torch.ones_like(src_loss),
+                *(p.grad for p in (sv_proxy, st_proxy, bs_proxy, es_proxy) if p.grad is not None),
+            ],
+        )
+        _propagate_proxies((text_eos, text_all), (te_proxy, ta_proxy))
+
+        loss_u_val = sum(loss_u_vals) / n_targets
+        loss_ind_val = loss_x_ind_val + sum(loss_u_ind_vals) / n_targets
+        loss_im_val = sum(loss_im_vals) / n_targets
+        loss_causal_val = sum(causal_vals) / n_targets
+        loss_unimos_val = sum(unimos_vals) / n_targets
+        loss_evi_val = sum(evi_vals) / n_targets
+        total_val = (
+            loss_x_val
+            + self.u_weight * loss_u_val
+            + loss_ind_val
+            + loss_im_val
+            + loss_causal_val
+            + loss_unimos_val
+            + loss_evi_val
+        )
+        components = {
+            "loss_x": loss_x_val,
+            "loss_u": loss_u_val,
+            "loss_ind": loss_ind_val,
+            "loss_im": loss_im_val,
+            "loss_causal": loss_causal_val,
+            "loss_unimos": loss_unimos_val,
+            "loss_evi": loss_evi_val,
+        }
+        return total_val, components
