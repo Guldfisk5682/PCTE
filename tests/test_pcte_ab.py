@@ -301,3 +301,116 @@ def test_pcte_ab_cli_validation_and_matrix_dry_run(monkeypatch, tmp_path):
     )
     payload = json.loads(proc.stdout)
     assert len(payload["jobs"]) == 9
+
+
+def test_pcte_b_v2_shared_prompt_ind_selfmix_and_refresh(monkeypatch, tmp_path):
+    monkeypatch.setattr(clip_mod, "tokenize", _fake_tokenize_factory())
+    clip_model = _tiny_clip(vit=False)
+    names = ["backpack", "bike", "calculator"]
+    prompts = MTDAPromptGenerator(names, clip_model, clip_mod.tokenize, "Amazon", ["DSLR", "Webcam"], "A", seed=42, m1=2, m2=2)
+    base_tokens = clip_mod.tokenize([f"A photo of a {n}" for n in names])
+    model = SpatialPCTEModel(
+        clip_model,
+        prompts,
+        base_tokens,
+        decoder_layers=1,
+        transformer_width=16,
+        transformer_heads=2,
+        tokenize=clip_mod.tokenize,
+        use_domain_prior=True,
+    )
+    assert not torch.equal(model.prior_features("DSLR"), model.base_features)
+
+    bank = SourceCentroidBank(len(names), 16)
+    registry = CrossModalTeacherRegistry(
+        SpatialTeacherSnapshot,
+        ["DSLR", "Webcam"],
+        len(names),
+        16,
+        entropies={"DSLR": 0.1, "Webcam": 0.8},
+    )
+    optimizers = CrossModalBranchOptimizers(model, model.decoder_parameters(), updates=4)
+    assert optimizers.class_optimizer is not None
+
+    out = pcte_b_step(
+        model,
+        bank,
+        registry,
+        optimizers,
+        model.encode_spatial(torch.randn(4, 3, 64, 64)),
+        torch.tensor([0, 1, 2, 0]),
+        {
+            "DSLR": model.encode_spatial(torch.randn(4, 3, 64, 64)),
+            "Webcam": model.encode_spatial(torch.randn(4, 3, 64, 64)),
+        },
+        pseudo_weight=1.0,
+        im_weight=1.0,
+        step=3,
+        total_steps=4,
+        ind_weight=1.0,
+        self_mix_max=0.9,
+        self_mix_gamma=2.0,
+    )
+    assert torch.isfinite(torch.tensor(out["total_loss"]))
+    assert all(p.grad is None for p in model.clip.parameters())
+    assert prompts.class_contexts["shared"].grad is not None and torch.isfinite(prompts.class_contexts["shared"].grad).all()
+    assert all(v > 0 for v in out["target_ind"].values())
+
+    # End-to-end pause/resume with v2 flags + teacher refresh + run-tag
+    data_root = _setup_3domain_root(tmp_path)
+
+    def _fake_load(ckpt, device="cpu"):
+        def _tf(im):
+            return torch.zeros(3, 64, 64)
+
+        return clip_model, _tf, "RN50", tmp_path / "RN50.pt", "fake_sha"
+
+    monkeypatch.setattr(runner, "load_frozen_clip", _fake_load)
+    cli = build_parser()
+    flags = [
+        "--method", "PCTE_B",
+        "--teacher-graph", "gated_asym",
+        "--pcte-prompt-variant", "A",
+        "--domain-prior",
+        "--im-weight", "1.0",
+        "--pseudo-weight", "1.0",
+        "--ind-weight", "1.0",
+        "--self-mix-max", "0.9",
+        "--self-mix-gamma", "2.0",
+        "--teacher-refresh-interval", "2",
+        "--run-tag", "v2_m123",
+        "--dataset", "auto",
+        "--data-root", str(data_root),
+        "--clip-checkpoint", "RN50",
+        "--source", "Amazon",
+        "--device", "cpu",
+        "--steps", "4",
+        "--batch-size", "2",
+        "--m1", "2",
+        "--m2", "2",
+        "--pcte-decoder-layers", "1",
+        "--checkpoint-every", "2",
+        "--eval-every", "0",
+        "--workers", "0",
+        "--output-dir", str(tmp_path / "runs_v2"),
+        "--cache-dir", str(tmp_path / "cache_v2"),
+    ]
+    run_dir = runner.run_experiment(cli.parse_args([*flags, "--stop-after", "2"]))
+    assert (run_dir / "last.pt").exists()
+    assert not (run_dir / "metrics.json").exists()
+
+    run_dir2 = runner.run_experiment(cli.parse_args([*flags, "--resume"]))
+    assert run_dir2 == run_dir
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    assert metrics["status"] == "complete"
+    assert metrics["checkpoint_prediction_roundtrip"] is True
+    assert metrics["config"]["prompt_variant"] == "A"
+    assert metrics["config"]["method"] == "PCTE_B_ga3_h0.2_v2_m123"
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines() if line.strip()]
+    event_types = {e["event"] for e in events}
+    assert "admission" in event_types and "refresh" in event_types
+
+    summary = summarize(tmp_path / "runs_v2", tmp_path / "reports_v2")
+    macro_all = next(r for r in summary[("office31", "RN50")]["macro"] if r["source"] == "All")
+    assert macro_all["PCTE_B_ga3_h0.2_v2_m123"] is not None
+

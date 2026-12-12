@@ -207,22 +207,29 @@ def _resolve_targets(resolved, source, args):
 def _method_label(args):
     graph = getattr(args, "teacher_graph", "full")
     is_teacher_pcte = (args.method in VARIANTS and MODES[args.method] != "base") or args.method in ENHANCED_METHODS
+    label = args.method
     if is_teacher_pcte and graph != "full":
         if graph == "entropy_gate":
             margin = getattr(args, "entropy_margin", 0.1)
-            return f"{args.method}_eg{margin:g}"
-        if graph == "ratio_gate":
+            label = f"{args.method}_eg{margin:g}"
+        elif graph == "ratio_gate":
             ratio = getattr(args, "entropy_ratio", 1.5)
-            return f"{args.method}_rg{ratio:g}"
-        if graph == "soft_asym":
+            label = f"{args.method}_rg{ratio:g}"
+        elif graph == "soft_asym":
             alpha = getattr(args, "asym_alpha", 3.0)
-            return f"{args.method}_sa{alpha:g}"
-        if graph == "gated_asym":
+            label = f"{args.method}_sa{alpha:g}"
+        elif graph == "gated_asym":
             alpha = getattr(args, "asym_alpha", 3.0)
             tau = getattr(args, "max_norm_entropy", 0.2)
-            return f"{args.method}_ga{alpha:g}_h{tau:g}"
-        return f"{args.method}_{graph}"
-    return args.method
+            label = f"{args.method}_ga{alpha:g}_h{tau:g}"
+        else:
+            label = f"{args.method}_{graph}"
+    tag = getattr(args, "run_tag", None)
+    if tag and args.method in ENHANCED_METHODS:
+        clean_tag = str(tag).strip().replace(" ", "_")
+        if clean_tag:
+            label = f"{label}_{clean_tag}"
+    return label
 
 
 def _run_dir(args, dataset_name, backbone, source, targets):
@@ -366,11 +373,14 @@ def run_experiment(args):
         raise FileExistsError(f"existing run requires --resume: {root}")
 
     base_tokens = clip.tokenize([f"A photo of a {name.replace('_', ' ')}" for name in names]).to(args.device)
-    prompt_variant = (
-        "B"
-        if args.method in (*VARIANTS, *ENHANCED_METHODS)
-        else ("A" if args.method in ("source_only", "zero_shot", "CRPL") else args.method)
-    )
+    if args.method in ENHANCED_METHODS:
+        prompt_variant = str(getattr(args, "pcte_prompt_variant", "B"))
+    elif args.method in VARIANTS:
+        prompt_variant = "B"
+    elif args.method in ("source_only", "zero_shot", "CRPL"):
+        prompt_variant = "A"
+    else:
+        prompt_variant = args.method
     prompts = MTDAPromptGenerator(
         names, clip_model, clip.tokenize, source, targets, prompt_variant, args.seed, args.m1, args.m2
     ).to(args.device)
@@ -387,6 +397,8 @@ def run_experiment(args):
             prompts,
             base_tokens,
             decoder_layers=int(getattr(args, "pcte_decoder_layers", 2)),
+            tokenize=clip.tokenize,
+            use_domain_prior=bool(getattr(args, "domain_prior", False)),
         ).to(args.device)
     else:
         model = PromptModel(clip_model, prompts, base_tokens).to(args.device)
@@ -1037,6 +1049,12 @@ def _run_cross_modal_pcte(
     im_weight = float(getattr(args, "im_weight", 0.3))
     pseudo_weight = float(getattr(args, "pseudo_weight", 0.5))
     pseudo_threshold = float(getattr(args, "pseudo_threshold", 0.6))
+    ind_weight = float(getattr(args, "ind_weight", 0.0))
+    self_mix_max = float(getattr(args, "self_mix_max", 0.0))
+    self_mix_gamma = float(getattr(args, "self_mix_gamma", 2.0))
+    teacher_refresh_interval = int(getattr(args, "teacher_refresh_interval", 0))
+    domain_prior = bool(getattr(args, "domain_prior", False))
+    run_tag = getattr(args, "run_tag", None)
     eval_limit = int(getattr(args, "evaluation_limit", 0))
 
     order_entropies = {d: s["mean_entropy"] for d, s in order["statistics"].items()}
@@ -1074,7 +1092,7 @@ def _run_cross_modal_pcte(
         "dataset": resolved.name,
         "layout": resolved.layout,
         "backbone": backbone,
-        "prompt_variant": "B",
+        "prompt_variant": model.prompts.variant,
         "source": source,
         "targets": targets,
         "seed": args.seed,
@@ -1091,6 +1109,12 @@ def _run_cross_modal_pcte(
         "im_weight": im_weight,
         "pseudo_weight": pseudo_weight,
         "pseudo_threshold": pseudo_threshold,
+        "ind_weight": ind_weight if is_spatial else 0.0,
+        "self_mix_max": self_mix_max if is_spatial else 0.0,
+        "self_mix_gamma": self_mix_gamma if is_spatial else None,
+        "teacher_refresh_interval": teacher_refresh_interval,
+        "domain_prior": domain_prior if is_spatial else False,
+        "run_tag": run_tag,
         "target_gradient_scale": 1.0 / len(targets),
         "optimizer": "AdamW per branch + warmup-cosine shared cross-modal AdamW",
         "weight_decay": 0.01,
@@ -1173,7 +1197,7 @@ def _run_cross_modal_pcte(
         })
         return evaluation, predictions
 
-    def admit_teacher(domain, step):
+    def admit_teacher(domain, step, event="admission"):
         tic = time.monotonic()
         snapshot = snapshot_cls.capture(model, domain, step)
         registry.commit(snapshot, None)
@@ -1183,7 +1207,7 @@ def _run_cross_modal_pcte(
             "variant": args.method,
             "seed": args.seed,
             "step": step,
-            "event": "admission",
+            "event": event,
             "new_teacher_version": snapshot.version,
             "reference_teachers_for_each_target": {d: ["Source", *registry.references(d)] for d in targets},
             "refresh_seconds": time.monotonic() - tic,
@@ -1239,6 +1263,11 @@ def _run_cross_modal_pcte(
                         pseudo_weight=pseudo_weight,
                         pseudo_threshold=pseudo_threshold,
                         im_weight=im_weight,
+                        step=step,
+                        total_steps=schedule.total_steps,
+                        ind_weight=ind_weight,
+                        self_mix_max=self_mix_max,
+                        self_mix_gamma=self_mix_gamma,
                     )
                 else:
                     result = pcte_a_step(
@@ -1269,8 +1298,18 @@ def _run_cross_modal_pcte(
                     "elapsed_seconds": elapsed(),
                 })
                 admissions = schedule.admissions(step)
+                refreshes = (
+                    tuple(
+                        d for d in targets
+                        if d in registry.snapshots and d not in admissions
+                    )
+                    if teacher_refresh_interval > 0 and step % teacher_refresh_interval == 0
+                    else ()
+                )
                 for domain in admissions:
-                    admit_teacher(domain, step)
+                    admit_teacher(domain, step, event="admission")
+                for domain in refreshes:
+                    admit_teacher(domain, step, event="refresh")
                 if args.eval_every > 0 and step % args.eval_every == 0 and step != schedule.total_steps:
                     diagnose(step, "interval")
                 if step == 20 or step % args.log_every == 0 or step == stop:
@@ -1285,7 +1324,7 @@ def _run_cross_modal_pcte(
                         "elapsed_seconds": elapsed(),
                         "total_loss": result["total_loss"],
                     }), flush=True)
-                if step % args.checkpoint_every == 0 or admissions or step == stop:
+                if step % args.checkpoint_every == 0 or admissions or refreshes or step == stop:
                     shared_state = model.decoder_state_dict() if is_spatial else model.visual_adapter.state_dict()
                     save_checkpoint(root / "last.pt", {
                         "prompts": model.prompts.state_dict(),

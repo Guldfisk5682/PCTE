@@ -103,7 +103,9 @@ class CoupledPCTEModel(PromptModel):
         return list(self.visual_adapter.parameters())
 
 
-def _apply_context_decoder(decoder, gamma_v, gamma_t, global_feat, spatial_feat, text_eos, dom_ctx):
+def _apply_context_decoder(
+    decoder, gamma_v, gamma_t, global_feat, spatial_feat, text_eos, dom_ctx, return_ind: bool = False
+):
     batch, channels, height, width = spatial_feat.shape
     visual_contexts = torch.cat(
         [global_feat.reshape(batch, channels, 1), spatial_feat.reshape(batch, channels, height * width)],
@@ -114,11 +116,15 @@ def _apply_context_decoder(decoder, gamma_v, gamma_t, global_feat, spatial_feat,
     text_emb = text_eos.unsqueeze(0).expand(batch, -1, -1)
     text_diff = decoder(text_emb, visual_contexts)
     updated_text = F.normalize(text_emb + gamma_t * text_diff, dim=-1)
-    return torch.einsum("bc,bkc->bk", updated_vis, updated_text)
+    sim = torch.einsum("bc,bkc->bk", updated_vis, updated_text)
+    if not return_ind:
+        return sim
+    ind_sim = updated_vis @ updated_text.mean(dim=1).T
+    return sim, ind_sim
 
 
 class SpatialPCTEModel(nn.Module):
-    """Scheme B: PCTE with domain-specific prompts and shared lightweight spatial ContextDecoder."""
+    """Scheme B: PCTE with domain/shared prompts and shared lightweight spatial ContextDecoder."""
 
     def __init__(
         self,
@@ -129,13 +135,27 @@ class SpatialPCTEModel(nn.Module):
         transformer_width: int = 256,
         transformer_heads: int = 4,
         dropout: float = 0.1,
+        tokenize=None,
+        use_domain_prior: bool = True,
     ):
         super().__init__()
         self.clip = clip_model.float().eval().requires_grad_(False)
         self.prompts = prompts
+        self.use_domain_prior = bool(use_domain_prior)
         with torch.no_grad():
             base = F.normalize(self.clip.encode_text(base_tokens).float(), dim=-1)
         self.register_buffer("base_features", base)
+        if tokenize is not None:
+            with torch.no_grad():
+                for domain in prompts.targets:
+                    d_text = domain.replace("_", " ").lower()
+                    dom_prompts = [
+                        f"a {d_text} photo of a {name.replace('_', ' ')}." for name in prompts.classnames
+                    ]
+                    dom_tokens = tokenize(dom_prompts).to(base.device)
+                    dom_emb = F.normalize(self.clip.encode_text(dom_tokens).float(), dim=-1)
+                    prior = F.normalize(0.5 * base + 0.5 * dom_emb, dim=-1)
+                    self.register_buffer(f"domain_prior_{prompts.domain_keys[domain]}", prior)
         self.image_encoder = _build_spatial_image_encoder(self.clip)
         self.text_encoder = FrozenTextContextEncoder(self.clip)
         visual_dim = int(self.base_features.shape[-1])
@@ -161,6 +181,11 @@ class SpatialPCTEModel(nn.Module):
             dropout=dropout,
         ).eval().requires_grad_(False)
         object.__setattr__(self, "_teacher_decoder", teacher_decoder)
+
+    def prior_features(self, domain: str) -> torch.Tensor:
+        if not self.use_domain_prior or domain not in self.prompts.domain_keys:
+            return self.base_features
+        return getattr(self, f"domain_prior_{self.prompts.domain_keys[domain]}", self.base_features)
 
     @property
     def scale(self) -> torch.Tensor:
@@ -204,9 +229,10 @@ class SpatialPCTEModel(nn.Module):
         spatial_feat: torch.Tensor,
         domain: str,
         cached_text=None,
-    ) -> torch.Tensor:
+        return_ind: bool = False,
+    ):
         text_eos, dom_ctx = self.encode_domain_text(domain) if cached_text is None else cached_text
-        sim = _apply_context_decoder(
+        out = _apply_context_decoder(
             self.context_decoder,
             self.gamma_v,
             self.gamma_t,
@@ -214,8 +240,12 @@ class SpatialPCTEModel(nn.Module):
             spatial_feat,
             text_eos,
             dom_ctx,
+            return_ind=return_ind,
         )
-        return self.scale * sim
+        if not return_ind:
+            return self.scale * out
+        sim, ind_sim = out
+        return self.scale * sim, self.scale * ind_sim
 
     @torch.no_grad()
     def score_with_snapshot(

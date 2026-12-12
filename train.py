@@ -41,6 +41,13 @@ def build_parser():
     cli.add_argument("--pseudo-weight", type=float, default=0.5, help="confidence-filtered pseudo-label CE weight for PCTE_A/PCTE_B (>= 0)")
     cli.add_argument("--pseudo-threshold", type=float, default=0.6, help="ensemble confidence threshold for pseudo-label CE in PCTE_A/PCTE_B")
     cli.add_argument("--pcte-decoder-layers", type=int, default=2, help="ContextDecoder transformer layers for PCTE_B")
+    cli.add_argument("--pcte-prompt-variant", choices=["A", "B"], default="B", help="prompt sharing variant for PCTE_A/PCTE_B (A shared class vs B isolated)")
+    cli.add_argument("--ind-weight", type=float, default=0.0, help="instance discrimination loss weight for PCTE_B (>= 0)")
+    cli.add_argument("--self-mix-max", type=float, default=0.0, help="max entropy-gated self-bootstrap mixing weight in [0, 1] for PCTE_B")
+    cli.add_argument("--self-mix-gamma", type=float, default=2.0, help="entropy attenuation rate for PCTE_B self-bootstrap mixing (>= 0)")
+    cli.add_argument("--teacher-refresh-interval", type=int, default=0, help="refresh admitted teacher snapshots every N steps (0 disables)")
+    cli.add_argument("--domain-prior", action="store_true", help="blend domain-aware static CLIP text prior into PCTE_B teacher ensemble")
+    cli.add_argument("--run-tag", default=None, help="optional suffix appended to PCTE_A/PCTE_B output method label")
     cli.add_argument("--threshold", type=float, default=0.7)
     cli.add_argument("--beta", type=float, default=10.0)
     cli.add_argument("--refresh-interval", type=int, default=200)
@@ -92,8 +99,8 @@ def main():
     for name in positive_ints:
         if getattr(args, name) < 1:
             cli.error(f"--{name.replace('_', '-')} must be positive")
-    if args.workers < 0 or args.eval_every < 0 or args.evaluation_limit < 0:
-        cli.error("workers and evaluation intervals cannot be negative")
+    if args.workers < 0 or args.eval_every < 0 or args.evaluation_limit < 0 or args.teacher_refresh_interval < 0:
+        cli.error("workers, refresh, and evaluation intervals cannot be negative")
     if (
         args.learning_rate <= 0
         or args.adapter_lr <= 0
@@ -104,6 +111,9 @@ def main():
         or args.im_weight < 0
         or args.pseudo_weight < 0
         or not 0.0 < args.pseudo_threshold <= 1.0
+        or args.ind_weight < 0
+        or not 0.0 <= args.self_mix_max <= 1.0
+        or args.self_mix_gamma < 0
         or args.beta < 0
         or args.entropy_margin < 0
         or args.entropy_ratio < 1.0

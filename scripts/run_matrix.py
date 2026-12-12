@@ -73,6 +73,13 @@ def main():
     cli.add_argument("--pseudo-weight", type=float, default=0.5)
     cli.add_argument("--pseudo-threshold", type=float, default=0.6)
     cli.add_argument("--pcte-decoder-layers", type=int, default=2)
+    cli.add_argument("--pcte-prompt-variant", choices=["A", "B"], default="B")
+    cli.add_argument("--ind-weight", type=float, default=0.0)
+    cli.add_argument("--self-mix-max", type=float, default=0.0)
+    cli.add_argument("--self-mix-gamma", type=float, default=2.0)
+    cli.add_argument("--teacher-refresh-interval", type=int, default=0)
+    cli.add_argument("--domain-prior", action="store_true")
+    cli.add_argument("--run-tag", default=None)
     cli.add_argument("--eval-every", type=int, default=None)
     cli.add_argument("--save-diagnostics", action="store_true")
     cli.add_argument("--resume-failed", action="store_true")
@@ -95,6 +102,10 @@ def main():
         or args.im_weight < 0
         or args.pseudo_weight < 0
         or not 0.0 < args.pseudo_threshold <= 1.0
+        or args.ind_weight < 0
+        or not 0.0 <= args.self_mix_max <= 1.0
+        or args.self_mix_gamma < 0
+        or args.teacher_refresh_interval < 0
     ):
         cli.error("invalid entropy gate/ratio/alpha/norm-entropy or OT/DAMP/PCTE-AB hyperparameter")
     if args.eval_every is not None and args.eval_every < 0:
@@ -140,7 +151,16 @@ def main():
         "--pseudo-weight", str(args.pseudo_weight),
         "--pseudo-threshold", str(args.pseudo_threshold),
         "--pcte-decoder-layers", str(args.pcte_decoder_layers),
+        "--pcte-prompt-variant", args.pcte_prompt_variant,
+        "--ind-weight", str(args.ind_weight),
+        "--self-mix-max", str(args.self_mix_max),
+        "--self-mix-gamma", str(args.self_mix_gamma),
+        "--teacher-refresh-interval", str(args.teacher_refresh_interval),
     ]
+    if args.domain_prior:
+        common += ["--domain-prior"]
+    if args.run_tag:
+        common += ["--run-tag", args.run_tag]
     if args.list_dir:
         common += ["--list-dir", args.list_dir]
     if args.split != "all":
@@ -184,6 +204,7 @@ def main():
             entropy_ratio=args.entropy_ratio,
             asym_alpha=args.asym_alpha,
             max_norm_entropy=args.max_norm_entropy,
+            run_tag=args.run_tag,
         ))
         key = f"{label}/{source}" + (f"->{target}" if target else "") + f"/seed_{seed}"
         device = devices.get()

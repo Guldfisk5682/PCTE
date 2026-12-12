@@ -32,20 +32,40 @@ def confidence_pseudo_ce(logits: torch.Tensor, probs: torch.Tensor, threshold: f
     return (F.cross_entropy(logits, labels, reduction="none") * mask).sum() / mask.sum()
 
 
+def individuation_loss(logits_ind: torch.Tensor) -> torch.Tensor:
+    """Symmetric instance-level image-text discrimination loss within a minibatch."""
+    labels = torch.arange(len(logits_ind), dtype=torch.long, device=logits_ind.device)
+    return 0.5 * (F.cross_entropy(logits_ind, labels) + F.cross_entropy(logits_ind.T, labels))
+
+
 class CrossModalBranchOptimizers:
-    """Per-domain prompt AdamW + shared cross-modal module AdamW with warmup cosine schedule."""
+    """Per-domain prompt AdamW + optional shared class prompt AdamW + warmup cosine shared module AdamW."""
 
     def __init__(self, model, shared_params, updates: int, learning_rate: float = 0.003,
                  adapter_lr: float = 0.001, weight_decay: float = 0.01):
-        if model.prompts.variant != "B":
-            raise ValueError("cross-modal PCTE requires independent B prompts")
+        if model.prompts.variant not in ("A", "B"):
+            raise ValueError("cross-modal PCTE requires variant A (shared class) or B (isolated)")
         self.updates = int(updates)
         self.optimizers, self.schedulers = {}, {}
         for domain in model.prompts.domains:
-            params = [model.prompts.class_context(domain), model.prompts.domain_context(domain)]
+            if model.prompts.variant == "B":
+                params = [model.prompts.class_context(domain), model.prompts.domain_context(domain)]
+            else:
+                params = [model.prompts.domain_context(domain)]
             optimizer = torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
             self.optimizers[domain] = optimizer
             self.schedulers[domain] = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.updates)
+
+        if model.prompts.variant == "A":
+            self.class_optimizer = torch.optim.AdamW(
+                [model.prompts.class_contexts["shared"]], lr=learning_rate, weight_decay=weight_decay
+            )
+            self.class_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.class_optimizer, T_max=self.updates
+            )
+        else:
+            self.class_optimizer = None
+            self.class_scheduler = None
 
         self.shared_params = list(shared_params)
         self.shared_optimizer = torch.optim.AdamW(self.shared_params, lr=adapter_lr, weight_decay=weight_decay)
@@ -70,6 +90,8 @@ class CrossModalBranchOptimizers:
     def zero_grad(self):
         for optimizer in self.optimizers.values():
             optimizer.zero_grad(set_to_none=True)
+        if self.class_optimizer is not None:
+            self.class_optimizer.zero_grad(set_to_none=True)
         self.shared_optimizer.zero_grad(set_to_none=True)
 
     def step(self, domains, sample_counts):
@@ -79,11 +101,14 @@ class CrossModalBranchOptimizers:
             self.update_counts[domain] += 1
             self.samples[domain] += sample_counts[domain]
             self.step_calls += 1
+        if self.class_optimizer is not None:
+            self.class_optimizer.step()
+            self.class_scheduler.step()
         self.shared_optimizer.step()
         self.shared_scheduler.step()
 
     def state_dict(self):
-        return {
+        state = {
             "optimizers": {d: o.state_dict() for d, o in self.optimizers.items()},
             "schedulers": {d: s.state_dict() for d, s in self.schedulers.items()},
             "shared_optimizer": self.shared_optimizer.state_dict(),
@@ -92,11 +117,18 @@ class CrossModalBranchOptimizers:
             "samples": dict(self.samples),
             "step_calls": self.step_calls,
         }
+        if self.class_optimizer is not None:
+            state["class_optimizer"] = self.class_optimizer.state_dict()
+            state["class_scheduler"] = self.class_scheduler.state_dict()
+        return state
 
     def load_state_dict(self, state):
         for domain, optimizer in self.optimizers.items():
             optimizer.load_state_dict(state["optimizers"][domain])
             self.schedulers[domain].load_state_dict(state["schedulers"][domain])
+        if self.class_optimizer is not None:
+            self.class_optimizer.load_state_dict(state["class_optimizer"])
+            self.class_scheduler.load_state_dict(state["class_scheduler"])
         self.shared_optimizer.load_state_dict(state["shared_optimizer"])
         self.shared_scheduler.load_state_dict(state["shared_scheduler"])
         self.update_counts = dict(state["updates"])
@@ -259,7 +291,8 @@ def ensemble_spl_spatial(
 ):
     device = global_feat.device
     z = F.normalize(global_feat.float(), dim=-1)
-    base_sim = z @ model.base_features.detach().T
+    prior = model.prior_features(current).detach()
+    base_sim = z @ prior.T
     source_sim = model.score_with_snapshot(
         global_feat, spatial_feat, source_eos, source_dom_ctx, source_decoder_state, source_gamma_v, source_gamma_t
     )
@@ -360,8 +393,13 @@ def pcte_b_step(
     pseudo_weight: float = 0.5,
     pseudo_threshold: float = 0.6,
     im_weight: float = 0.3,
+    step: int = 1,
+    total_steps: int = 1,
+    ind_weight: float = 0.0,
+    self_mix_max: float = 0.0,
+    self_mix_gamma: float = 2.0,
 ):
-    """One optimization step for Scheme B (Spatial ContextDecoder + E2H ensemble)."""
+    """One optimization step for Scheme B (Spatial ContextDecoder + E2H ensemble + optional mechanisms)."""
     if set(target_spatial_dict) != set(model.prompts.targets):
         raise ValueError("every configured target must supply exactly one batch")
     model.train()
@@ -378,8 +416,12 @@ def pcte_b_step(
         src_gv = model.gamma_v.detach().clone()
         src_gt = model.gamma_t.detach().clone()
 
-    src_logits = model.forward_spatial_logits(src_global, src_map, model.prompts.source)
-    source_loss = F.cross_entropy(src_logits, source_labels)
+    if ind_weight > 0:
+        src_logits, src_ind = model.forward_spatial_logits(src_global, src_map, model.prompts.source, return_ind=True)
+        source_loss = F.cross_entropy(src_logits, source_labels) + ind_weight * individuation_loss(src_ind)
+    else:
+        src_logits = model.forward_spatial_logits(src_global, src_map, model.prompts.source)
+        source_loss = F.cross_entropy(src_logits, source_labels)
     if not torch.isfinite(source_loss):
         raise ValueError("nonfinite PCTE_B Source CE")
     source_loss.backward()
@@ -387,7 +429,8 @@ def pcte_b_step(
     sample_counts[model.prompts.source] = len(src_global)
 
     n_targets = len(target_spatial_dict)
-    tgt_spl, tgt_pseudo, tgt_im, tgt_total = {}, {}, {}, {}
+    tgt_spl, tgt_pseudo, tgt_im, tgt_ind, tgt_total = {}, {}, {}, {}, {}
+    progress = float(step - 1) / float(max(1, total_steps - 1)) if total_steps > 1 else 0.0
     for domain, pair in target_spatial_dict.items():
         if not (isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], torch.Tensor)):
             raise TypeError("target training accepts visual features only, never labels")
@@ -404,17 +447,38 @@ def pcte_b_step(
             registry,
             domain,
         )
-        logits = model.forward_spatial_logits(t_global, t_map, domain)
+        if ind_weight > 0:
+            logits, logits_ind = model.forward_spatial_logits(t_global, t_map, domain, return_ind=True)
+            l_ind = individuation_loss(logits_ind)
+        else:
+            logits = model.forward_spatial_logits(t_global, t_map, domain)
+            l_ind = logits.new_tensor(0.0)
+
+        if self_mix_max > 0:
+            h_norm = registry.entropies.get(domain, 0.0) / math.log(max(registry.classes, 2))
+            eta_max = self_mix_max * math.exp(-self_mix_gamma * h_norm)
+            eta = max(0.0, min(1.0, eta_max * progress))
+            q_mixed = ((1.0 - eta) * q_ens + eta * F.softmax(logits, dim=-1)).detach()
+        else:
+            eta = 0.0
+            q_mixed = q_ens
+
         l_spl = soft_cross_entropy(logits, q_ens)
-        l_pseudo = confidence_pseudo_ce(logits, q_ens, pseudo_threshold)
+        l_pseudo = confidence_pseudo_ce(logits, q_mixed, pseudo_threshold)
         l_im = target_im_loss(logits)
-        domain_loss = lambda_target * l_spl + pseudo_weight * l_pseudo + im_weight * l_im
+        domain_loss = (
+            (1.0 - eta) * lambda_target * l_spl
+            + pseudo_weight * l_pseudo
+            + im_weight * l_im
+            + ind_weight * l_ind
+        )
         if not torch.isfinite(domain_loss):
             raise ValueError(f"nonfinite PCTE_B target loss: {domain}")
         (domain_loss / n_targets).backward()
         tgt_spl[domain] = float(l_spl.detach())
         tgt_pseudo[domain] = float(l_pseudo.detach())
         tgt_im[domain] = float(l_im.detach())
+        tgt_ind[domain] = float(l_ind.detach())
         tgt_total[domain] = float(domain_loss.detach())
         updated_domains.append(domain)
         sample_counts[domain] = len(t_global)
@@ -427,6 +491,7 @@ def pcte_b_step(
         "target_spl": tgt_spl,
         "target_conf_ce": tgt_pseudo,
         "target_im": tgt_im,
+        "target_ind": tgt_ind,
         "total_loss": src_val + sum(tgt_total.values()) / n_targets,
     }
 
