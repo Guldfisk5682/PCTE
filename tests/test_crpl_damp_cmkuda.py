@@ -118,15 +118,22 @@ def test_frozen_resnet_spatial_encoder_matches_clip_encode_image():
 @pytest.mark.parametrize("n_cls", [5, 31, 65, 126])
 def test_causal_disentangler_arbitrary_classes_and_compact_params(n_cls):
     disentangler = CausalDisentangler(dim=256, n_tokens=n_cls)
+    assert not any(isinstance(m, torch.nn.AdaptiveAvgPool2d) for m in disentangler.modules())
     param_count = sum(p.numel() for p in disentangler.parameters())
     assert param_count < 500_000
-    f1, b1, e1, b_vis = disentangler(torch.randn(2, 1, 256))
-    assert f1.shape == b1.shape == e1.shape == (2, 256)
-    assert b_vis.shape == (2, 1, 256)
+    prior = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        f1, b1, e1, b_vis = disentangler(torch.randn(2, 1, 256))
+        assert f1.shape == b1.shape == e1.shape == (2, 256)
+        assert b_vis.shape == (2, 1, 256)
 
-    f2, b2, e2, b_txt = disentangler(torch.randn(2, n_cls, 256))
-    assert f2.shape == b2.shape == e2.shape == (2, 256)
-    assert b_txt.shape == (2, n_cls, 256)
+        f2, b2, e2, b_txt = disentangler(torch.randn(2, n_cls, 256))
+        assert f2.shape == b2.shape == e2.shape == (2, 256)
+        assert b_txt.shape == (2, n_cls, 256)
+        (b_vis.sum() + b_txt.sum() + f1.sum() + e2.sum()).backward()
+    finally:
+        torch.use_deterministic_algorithms(prior)
 
 
 @pytest.mark.parametrize("cls", [DAMPMTDA, CMKUDAMTDA])

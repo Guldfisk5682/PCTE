@@ -248,8 +248,6 @@ class CoordAtt(nn.Module):
 
     def __init__(self, inp: int, oup: int, reduction: int = 32):
         super().__init__()
-        self.pool_h = nn.AdaptiveAvgPool2d((None, 1))
-        self.pool_w = nn.AdaptiveAvgPool2d((1, None))
         mip = max(8, inp // reduction)
         self.conv1 = nn.Conv2d(inp, mip, kernel_size=1)
         self.bn1 = nn.BatchNorm2d(mip)
@@ -259,8 +257,8 @@ class CoordAtt(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         _, _, height, width = x.shape
-        x_h = self.pool_h(x)
-        x_w = self.pool_w(x).permute(0, 1, 3, 2)
+        x_h = x.mean(dim=3, keepdim=True)
+        x_w = x.mean(dim=2, keepdim=True).permute(0, 1, 3, 2)
         y = self.act(self.bn1(self.conv1(torch.cat([x_h, x_w], dim=2))))
         x_h, x_w = torch.split(y, [height, width], dim=2)
         x_w = x_w.permute(0, 1, 3, 2)
@@ -275,7 +273,6 @@ class CausalDisentangler(nn.Module):
         self.dim = int(dim)
         self.n_tokens = int(n_tokens)
         self.ca = CoordAtt(self.dim, self.dim)
-        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.linear1 = nn.Linear(self.dim, self.dim)
         self.linear3 = nn.Sequential(nn.Linear(self.dim, self.dim), nn.BatchNorm1d(self.dim))
 
@@ -328,9 +325,9 @@ class CausalDisentangler(nn.Module):
             b_tok = self.token_up(b_map.reshape(batch, channels, side * side))
             b_tok = self.token_bn(b_tok).transpose(1, 2)
 
-        f2 = self.avgpool(f_map).flatten(1)
-        b2 = self.avgpool(b_map).flatten(1)
-        e2 = self.avgpool(e_map).flatten(1)
+        f2 = f_map.mean(dim=(2, 3))
+        b2 = b_map.mean(dim=(2, 3))
+        e2 = e_map.mean(dim=(2, 3))
         return f2, b2, e2, b_tok
 
 
