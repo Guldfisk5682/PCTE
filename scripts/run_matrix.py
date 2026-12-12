@@ -67,6 +67,12 @@ def main():
     cli.add_argument("--ot-weight", type=float, default=0.5)
     cli.add_argument("--damp-tau", type=float, default=0.6)
     cli.add_argument("--damp-u", type=float, default=1.0)
+    cli.add_argument("--adapter-dim", type=int, default=256)
+    cli.add_argument("--adapter-lr", type=float, default=0.001)
+    cli.add_argument("--im-weight", type=float, default=0.3)
+    cli.add_argument("--pseudo-weight", type=float, default=0.5)
+    cli.add_argument("--pseudo-threshold", type=float, default=0.6)
+    cli.add_argument("--pcte-decoder-layers", type=int, default=2)
     cli.add_argument("--eval-every", type=int, default=None)
     cli.add_argument("--save-diagnostics", action="store_true")
     cli.add_argument("--resume-failed", action="store_true")
@@ -83,8 +89,14 @@ def main():
         or args.ot_weight < 0
         or args.damp_u < 0
         or not 0.0 < args.damp_tau <= 1.0
+        or args.adapter_dim < 1
+        or args.pcte_decoder_layers < 1
+        or args.adapter_lr <= 0
+        or args.im_weight < 0
+        or args.pseudo_weight < 0
+        or not 0.0 < args.pseudo_threshold <= 1.0
     ):
-        cli.error("invalid entropy gate/ratio/alpha/norm-entropy or OT/DAMP hyperparameter")
+        cli.error("invalid entropy gate/ratio/alpha/norm-entropy or OT/DAMP/PCTE-AB hyperparameter")
     if args.eval_every is not None and args.eval_every < 0:
         cli.error("--eval-every cannot be negative")
 
@@ -122,6 +134,12 @@ def main():
         "--ot-weight", str(args.ot_weight),
         "--damp-tau", str(args.damp_tau),
         "--damp-u", str(args.damp_u),
+        "--adapter-dim", str(args.adapter_dim),
+        "--adapter-lr", str(args.adapter_lr),
+        "--im-weight", str(args.im_weight),
+        "--pseudo-weight", str(args.pseudo_weight),
+        "--pseudo-threshold", str(args.pseudo_threshold),
+        "--pcte-decoder-layers", str(args.pcte_decoder_layers),
     ]
     if args.list_dir:
         common += ["--list-dir", args.list_dir]

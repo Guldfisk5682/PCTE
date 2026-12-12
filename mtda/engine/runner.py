@@ -1,5 +1,6 @@
 """Unified experiment lifecycle for Zero-Shot, Source-Only, SPL (A/B/C), and PCTE (R0M..R6)."""
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import json
@@ -10,8 +11,26 @@ import time
 import torch
 
 from mtda.data import BatchStream, build_visual_cache, resolve_dataset, resolve_domain
-from mtda.models import MTDAPromptGenerator, PromptModel, SourcePredictor, load_frozen_clip
+from mtda.models import (
+    CoupledPCTEModel,
+    MTDAPromptGenerator,
+    PromptModel,
+    SourcePredictor,
+    SpatialPCTEModel,
+    load_frozen_clip,
+)
 from mtda.utils import file_sha, git_head, implementation_digest, restore_rng, rng_state, seed_everything, write_json
+from .cross_modal import (
+    CoupledTeacherSnapshot,
+    CrossModalBranchOptimizers,
+    CrossModalTeacherRegistry,
+    SpatialTeacherSnapshot,
+    evaluate_coupled_targets,
+    evaluate_spatial_pcte_targets,
+    load_image_batch,
+    pcte_a_step,
+    pcte_b_step,
+)
 from .diagnostics import bank_diagnostics, full_inference
 from .evaluate import evaluate_targets
 from .schedule import MODES, VARIANTS, BudgetSchedule, difficulty_order
@@ -32,7 +51,8 @@ from .training import (
     train_step,
 )
 
-ALL_METHODS = ("zero_shot", "source_only", "A", "B", "C", "CRPL", *VARIANTS)
+ENHANCED_METHODS = ("PCTE_A", "PCTE_B")
+ALL_METHODS = ("zero_shot", "source_only", "A", "B", "C", "CRPL", *VARIANTS, *ENHANCED_METHODS)
 
 SPL_HISTORY_FIELDS = [
     "step",
@@ -66,6 +86,23 @@ PCTE_HISTORY_FIELDS = (
     "optimizer_step_calls",
     "source_samples",
     "target_samples",
+    "elapsed_seconds",
+)
+
+
+PCTE_AB_HISTORY_FIELDS = (
+    "source",
+    "method",
+    "seed",
+    "step",
+    "teacher_version",
+    "source_ce",
+    "target_spl",
+    "target_conf_ce",
+    "target_im",
+    "total_loss",
+    "prompt_lr",
+    "adapter_lr",
     "elapsed_seconds",
 )
 
@@ -169,7 +206,8 @@ def _resolve_targets(resolved, source, args):
 
 def _method_label(args):
     graph = getattr(args, "teacher_graph", "full")
-    if args.method in VARIANTS and MODES[args.method] != "base" and graph != "full":
+    is_teacher_pcte = (args.method in VARIANTS and MODES[args.method] != "base") or args.method in ENHANCED_METHODS
+    if is_teacher_pcte and graph != "full":
         if graph == "entropy_gate":
             margin = getattr(args, "entropy_margin", 0.1)
             return f"{args.method}_eg{margin:g}"
@@ -328,11 +366,30 @@ def run_experiment(args):
         raise FileExistsError(f"existing run requires --resume: {root}")
 
     base_tokens = clip.tokenize([f"A photo of a {name.replace('_', ' ')}" for name in names]).to(args.device)
-    prompt_variant = "B" if args.method in VARIANTS else ("A" if args.method in ("source_only", "zero_shot", "CRPL") else args.method)
+    prompt_variant = (
+        "B"
+        if args.method in (*VARIANTS, *ENHANCED_METHODS)
+        else ("A" if args.method in ("source_only", "zero_shot", "CRPL") else args.method)
+    )
     prompts = MTDAPromptGenerator(
         names, clip_model, clip.tokenize, source, targets, prompt_variant, args.seed, args.m1, args.m2
     ).to(args.device)
-    model = PromptModel(clip_model, prompts, base_tokens).to(args.device)
+    if args.method == "PCTE_A":
+        model = CoupledPCTEModel(
+            clip_model,
+            prompts,
+            base_tokens,
+            adapter_dim=int(getattr(args, "adapter_dim", 256)),
+        ).to(args.device)
+    elif args.method == "PCTE_B":
+        model = SpatialPCTEModel(
+            clip_model,
+            prompts,
+            base_tokens,
+            decoder_layers=int(getattr(args, "pcte_decoder_layers", 2)),
+        ).to(args.device)
+    else:
+        model = PromptModel(clip_model, prompts, base_tokens).to(args.device)
 
     # 1) Zero-Shot evaluation only
     if args.method == "zero_shot":
@@ -364,7 +421,13 @@ def run_experiment(args):
     if args.method in ("A", "B", "C", "CRPL"):
         return _run_spl_baseline(args, resolved, caches, model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root)
 
-    # 4) PCTE & Controlled Variants (R0M, R1..R6)
+    # 4) Cross-modal PCTE enhancements (PCTE_A / PCTE_B)
+    if args.method in ENHANCED_METHODS:
+        return _run_cross_modal_pcte(
+            args, resolved, caches, model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root
+        )
+
+    # 5) PCTE & Controlled Variants (R0M, R1..R6)
     return _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root)
 
 
@@ -909,6 +972,372 @@ def _run_pcte(args, resolved, caches, model, preprocess, backbone, checkpoint, w
             "global_steps": stop,
             "optimizer_step_calls": branches.step_calls,
             "training_seconds": elapsed(),
+            "peak_memory_bytes": torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else 0,
+            "source_bank": source_bank.diagnostics(),
+        }
+        write_json(root / "metrics.json", metrics)
+        print(json.dumps({"event": "complete", "run": str(root), "macro_accuracy": metrics["macro_accuracy"]}), flush=True)
+    else:
+        print(json.dumps({"event": "paused", "step": stop, "run": str(root)}), flush=True)
+    return root
+
+
+def _run_cross_modal_pcte(
+    args, resolved, caches, model, preprocess, backbone, checkpoint, weight_sha, source, targets, names, root
+):
+    is_spatial = args.method == "PCTE_B"
+    target_caches = {d: caches[d] for d in targets}
+    source_labels = resolved.labeled_dataset(source, preprocess).labels
+    order = _obtain_order(
+        args, model, caches, caches[source], source_labels, source, target_caches,
+        weight_sha, resolved.name, backbone,
+    )
+    if args.prepare_order_only:
+        print(json.dumps({"event": "order_ready", "source": source, **order}), flush=True)
+        return None
+
+    fractions = tuple(args.admission_fractions) if getattr(args, "admission_fractions", None) else None
+    schedule = BudgetSchedule("R4", tuple(order["order"]), args.steps, fractions, args.refresh_interval)
+    if is_spatial:
+        datasets = {d: resolved.unlabeled_dataset(d, preprocess) for d in [source, *targets]}
+        streams = {
+            domain: BatchStream(
+                torch.arange(len(datasets[domain]))[:, None],
+                args.batch_size,
+                _stream_seed(args.seed, domain),
+                source_labels if domain == source else None,
+            )
+            for domain in [source, *targets]
+        }
+        shared_params = model.decoder_parameters()
+        snapshot_cls = SpatialTeacherSnapshot
+    else:
+        datasets = None
+        streams = {
+            domain: BatchStream(
+                caches[domain].z_pre,
+                args.batch_size,
+                _stream_seed(args.seed, domain),
+                source_labels if domain == source else None,
+            )
+            for domain in [source, *targets]
+        }
+        shared_params = model.adapter_parameters()
+        snapshot_cls = CoupledTeacherSnapshot
+
+    source_bank = SourceCentroidBank(len(names), caches[source].z_pre.shape[-1]).to(args.device)
+    teacher_graph = getattr(args, "teacher_graph", "full")
+    entropy_margin = getattr(args, "entropy_margin", 0.1)
+    entropy_ratio = getattr(args, "entropy_ratio", 1.5)
+    asym_alpha = getattr(args, "asym_alpha", 3.0)
+    max_norm_entropy = getattr(args, "max_norm_entropy", 0.2)
+    adapter_dim = int(getattr(args, "adapter_dim", 256))
+    pcte_decoder_layers = int(getattr(args, "pcte_decoder_layers", 2))
+    adapter_lr = float(getattr(args, "adapter_lr", 0.001))
+    im_weight = float(getattr(args, "im_weight", 0.3))
+    pseudo_weight = float(getattr(args, "pseudo_weight", 0.5))
+    pseudo_threshold = float(getattr(args, "pseudo_threshold", 0.6))
+    eval_limit = int(getattr(args, "evaluation_limit", 0))
+
+    order_entropies = {d: s["mean_entropy"] for d, s in order["statistics"].items()}
+    registry = CrossModalTeacherRegistry(
+        snapshot_cls,
+        targets,
+        len(names),
+        caches[source].z_pre.shape[-1],
+        args.device,
+        teacher_graph=teacher_graph,
+        order=order["order"],
+        entropies=order_entropies,
+        entropy_margin=entropy_margin,
+        entropy_ratio=entropy_ratio,
+        asym_alpha=asym_alpha,
+        max_norm_entropy=max_norm_entropy,
+    )
+    branches = CrossModalBranchOptimizers(
+        model,
+        shared_params,
+        args.steps,
+        learning_rate=args.learning_rate,
+        adapter_lr=adapter_lr,
+    )
+    learnable_parameters = sum(p.numel() for p in [*model.prompts.parameters(), *shared_params])
+
+    config = {
+        "method": _method_label(args),
+        "variant": args.method,
+        "teacher_graph": teacher_graph,
+        "entropy_margin": entropy_margin if teacher_graph == "entropy_gate" else None,
+        "entropy_ratio": entropy_ratio if teacher_graph == "ratio_gate" else None,
+        "asym_alpha": asym_alpha if teacher_graph in ("soft_asym", "gated_asym") else None,
+        "max_norm_entropy": max_norm_entropy if teacher_graph == "gated_asym" else None,
+        "dataset": resolved.name,
+        "layout": resolved.layout,
+        "backbone": backbone,
+        "prompt_variant": "B",
+        "source": source,
+        "targets": targets,
+        "seed": args.seed,
+        "steps": args.steps,
+        "global_steps": schedule.total_steps,
+        "batch_size": args.batch_size,
+        "m1": args.m1,
+        "m2": args.m2,
+        "learning_rate": args.learning_rate,
+        "adapter_lr": adapter_lr,
+        "adapter_dim": None if is_spatial else adapter_dim,
+        "pcte_decoder_layers": pcte_decoder_layers if is_spatial else None,
+        "lambda_target": args.lambda_target,
+        "im_weight": im_weight,
+        "pseudo_weight": pseudo_weight,
+        "pseudo_threshold": pseudo_threshold,
+        "target_gradient_scale": 1.0 / len(targets),
+        "optimizer": "AdamW per branch + warmup-cosine shared cross-modal AdamW",
+        "weight_decay": 0.01,
+        "threshold": args.threshold,
+        "admission_fractions": list(schedule.admission_fractions),
+        "admission_steps": list(schedule.admission_steps),
+        "domain_order": order,
+        "data_root": str(resolved.data_root),
+        "clip_checkpoint": str(checkpoint),
+        "checkpoint_sha256": weight_sha,
+        "feature_fingerprints": {d: c.fingerprint for d, c in caches.items()},
+        "classnames": names,
+        "precision": "float32",
+        "target_training_ground_truth": False,
+        "checkpoint_selection": "fixed final budget",
+        "evaluation_limit": eval_limit,
+        "learnable_parameters": learnable_parameters,
+        "implementation_sha256": implementation_digest(),
+        "upstream_sha": git_head(),
+    }
+    root.mkdir(parents=True, exist_ok=True)
+
+    start_step, prior_elapsed = 0, 0.0
+    if args.resume:
+        state = torch.load(root / "last.pt", map_location="cpu", weights_only=False)
+        if state["config"] != config:
+            raise ValueError("resume configuration differs from checkpoint")
+        model.prompts.load_state_dict(state["prompts"])
+        if is_spatial:
+            model.load_decoder_state_dict(state["shared_module"])
+        else:
+            model.visual_adapter.load_state_dict(state["shared_module"])
+        source_bank.load_state_dict(state["source_bank"])
+        registry.load_state_dict(state["registry"], model.scale.device)
+        branches.load_state_dict(state["branches"])
+        for domain, stream in streams.items():
+            stream.load_state_dict(state["streams"][domain])
+        restore_rng(state["rng"])
+        start_step, prior_elapsed = state["step"], state["elapsed_seconds"]
+        trim_history(root / "history.csv", PCTE_AB_HISTORY_FIELDS, start_step)
+        trim_jsonl_artifacts(root, start_step)
+    else:
+        write_json(root / "config.json", config)
+    _record_environment(root, args, preprocess, backbone)
+
+    if args.device.startswith("cuda"):
+        torch.cuda.set_device(args.device)
+        torch.cuda.reset_peak_memory_stats(args.device)
+        torch.cuda.synchronize(args.device)
+    started = time.monotonic()
+
+    def elapsed():
+        return prior_elapsed + time.monotonic() - started
+
+    def teacher_versions_dict():
+        return {
+            "Source": f"source_update_{branches.update_counts[source]}",
+            **{d: s.version for d, s in registry.snapshots.items()},
+        }
+
+    def diagnose(step, event):
+        if is_spatial:
+            evaluation, predictions = evaluate_spatial_pcte_targets(
+                model, resolved, datasets, targets, args.eval_batch_size, args.workers, limit=eval_limit
+            )
+        else:
+            evaluation, predictions = evaluate_coupled_targets(
+                model, resolved, target_caches, targets, args.eval_batch_size, limit=eval_limit
+            )
+        append_event(root / "evaluations.jsonl", {
+            "source": source,
+            "variant": args.method,
+            "seed": args.seed,
+            "step": step,
+            "event": event,
+            "teacher_version": teacher_versions_dict(),
+            "targets": evaluation,
+            "effective_updates": dict(branches.update_counts),
+            "elapsed_seconds": elapsed(),
+        })
+        return evaluation, predictions
+
+    def admit_teacher(domain, step):
+        tic = time.monotonic()
+        snapshot = snapshot_cls.capture(model, domain, step)
+        registry.commit(snapshot, None)
+        record = {
+            "source": source,
+            "target": domain,
+            "variant": args.method,
+            "seed": args.seed,
+            "step": step,
+            "event": "admission",
+            "new_teacher_version": snapshot.version,
+            "reference_teachers_for_each_target": {d: ["Source", *registry.references(d)] for d in targets},
+            "refresh_seconds": time.monotonic() - tic,
+            "teacher_version": teacher_versions_dict(),
+        }
+        append_event(root / "events.jsonl", record)
+
+    if start_step == 0:
+        if args.eval_every > 0:
+            diagnose(0, "initial")
+        append_event(root / "events.jsonl", {
+            "source": source,
+            "variant": args.method,
+            "seed": args.seed,
+            "step": 0,
+            "event": "order",
+            "domain_order": order,
+        })
+
+    stop = min(schedule.total_steps, args.stop_after) if args.stop_after else schedule.total_steps
+    if stop < start_step:
+        raise ValueError("stop-after precedes checkpoint")
+
+    executor = ThreadPoolExecutor(max_workers=args.workers) if (is_spatial and args.workers > 0) else None
+    try:
+        with (root / "history.csv").open("a", newline="", buffering=1) as handle:
+            writer = csv.DictWriter(handle, fieldnames=PCTE_AB_HISTORY_FIELDS)
+            if handle.tell() == 0:
+                writer.writeheader()
+            for step in range(start_step + 1, stop + 1):
+                versions = teacher_versions_dict()
+                if is_spatial:
+                    src_idx, src_labels_batch = streams[source].next_batch()
+                    src_imgs = load_image_batch(datasets[source], src_idx.flatten().tolist(), executor).to(args.device)
+                    src_spatial = model.encode_spatial(src_imgs)
+                    tgt_spatial = {
+                        d: model.encode_spatial(
+                            load_image_batch(
+                                datasets[d], streams[d].next_batch().flatten().tolist(), executor
+                            ).to(args.device)
+                        )
+                        for d in targets
+                    }
+                    result = pcte_b_step(
+                        model,
+                        source_bank,
+                        registry,
+                        branches,
+                        src_spatial,
+                        src_labels_batch.to(args.device),
+                        tgt_spatial,
+                        lambda_target=args.lambda_target,
+                        pseudo_weight=pseudo_weight,
+                        pseudo_threshold=pseudo_threshold,
+                        im_weight=im_weight,
+                    )
+                else:
+                    result = pcte_a_step(
+                        model,
+                        source_bank,
+                        registry,
+                        branches,
+                        streams[source].next_batch(),
+                        {d: streams[d].next_batch() for d in targets},
+                        lambda_target=args.lambda_target,
+                        pseudo_weight=pseudo_weight,
+                        pseudo_threshold=pseudo_threshold,
+                        im_weight=im_weight,
+                    )
+                writer.writerow({
+                    "source": source,
+                    "method": _method_label(args),
+                    "seed": args.seed,
+                    "step": step,
+                    "teacher_version": json.dumps(versions),
+                    "source_ce": result["source_ce"],
+                    "target_spl": json.dumps(result["target_spl"]),
+                    "target_conf_ce": json.dumps(result["target_conf_ce"]),
+                    "target_im": json.dumps(result["target_im"]),
+                    "total_loss": result["total_loss"],
+                    "prompt_lr": branches.optimizers[source].param_groups[0]["lr"],
+                    "adapter_lr": branches.shared_lr,
+                    "elapsed_seconds": elapsed(),
+                })
+                admissions = schedule.admissions(step)
+                for domain in admissions:
+                    admit_teacher(domain, step)
+                if args.eval_every > 0 and step % args.eval_every == 0 and step != schedule.total_steps:
+                    diagnose(step, "interval")
+                if step == 20 or step % args.log_every == 0 or step == stop:
+                    print(json.dumps({
+                        "event": "progress",
+                        "method": _method_label(args),
+                        "dataset": resolved.name,
+                        "backbone": backbone,
+                        "source": source,
+                        "step": step,
+                        "total_steps": schedule.total_steps,
+                        "elapsed_seconds": elapsed(),
+                        "total_loss": result["total_loss"],
+                    }), flush=True)
+                if step % args.checkpoint_every == 0 or admissions or step == stop:
+                    shared_state = model.decoder_state_dict() if is_spatial else model.visual_adapter.state_dict()
+                    save_checkpoint(root / "last.pt", {
+                        "prompts": model.prompts.state_dict(),
+                        "shared_module": shared_state,
+                        "source_bank": source_bank.state_dict(),
+                        "registry": registry.state_dict(),
+                        "branches": branches.state_dict(),
+                        "streams": {d: s.state_dict() for d, s in streams.items()},
+                        "step": step,
+                        "config": config,
+                        "elapsed_seconds": elapsed(),
+                        "rng": rng_state(),
+                    })
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    if stop == schedule.total_steps:
+        results, predictions = diagnose(stop, "final")
+        reload = torch.load(root / "last.pt", map_location="cpu", weights_only=False)
+        model.prompts.load_state_dict(reload["prompts"])
+        if is_spatial:
+            model.load_decoder_state_dict(reload["shared_module"])
+        else:
+            model.visual_adapter.load_state_dict(reload["shared_module"])
+        spatial_bs = min(int(args.eval_batch_size), 64)
+        limit = min(eval_limit or spatial_bs, spatial_bs)
+        if is_spatial:
+            _, sample_predictions = evaluate_spatial_pcte_targets(
+                model, resolved, datasets, targets, args.eval_batch_size, args.workers, limit=limit
+            )
+        else:
+            _, sample_predictions = evaluate_coupled_targets(
+                model, resolved, target_caches, targets, args.eval_batch_size, limit=limit
+            )
+        for domain in targets:
+            if not torch.equal(sample_predictions[domain], predictions[domain][: len(sample_predictions[domain])]):
+                raise AssertionError("checkpoint restoration changes classifier predictions")
+        if any(count != args.steps for count in branches.update_counts.values()):
+            raise AssertionError("effective source/target budgets differ from contract")
+        metrics = {
+            "status": "smoke" if eval_limit else "complete",
+            "config": config,
+            "step": stop,
+            "targets": results,
+            "macro_accuracy": sum(r["accuracy"] for r in results.values()) / len(targets),
+            "effective_updates": branches.update_counts,
+            "sample_exposures": branches.samples,
+            "global_steps": stop,
+            "optimizer_step_calls": branches.step_calls,
+            "training_seconds": elapsed(),
+            "checkpoint_prediction_roundtrip": True,
             "peak_memory_bytes": torch.cuda.max_memory_allocated(args.device) if args.device.startswith("cuda") else 0,
             "source_bank": source_bank.diagnostics(),
         }

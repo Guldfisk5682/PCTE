@@ -35,6 +35,12 @@ def build_parser():
     cli.add_argument("--damp-u", type=float, default=1.0, help="unsupervised pseudo-label weight for DAMP/CMKUDA")
     cli.add_argument("--damp-n-ctx", type=int, default=32, help="prompt context tokens for DAMP/CMKUDA")
     cli.add_argument("--damp-decoder-layers", type=int, default=6, help="ContextDecoder transformer layers for DAMP/CMKUDA")
+    cli.add_argument("--adapter-dim", type=int, default=256, help="bottleneck dimension for PromptCoupledVisualAdapter in PCTE_A")
+    cli.add_argument("--adapter-lr", type=float, default=0.001, help="learning rate for shared cross-modal module in PCTE_A/PCTE_B")
+    cli.add_argument("--im-weight", type=float, default=0.3, help="target IM loss weight for PCTE_A/PCTE_B (>= 0)")
+    cli.add_argument("--pseudo-weight", type=float, default=0.5, help="confidence-filtered pseudo-label CE weight for PCTE_A/PCTE_B (>= 0)")
+    cli.add_argument("--pseudo-threshold", type=float, default=0.6, help="ensemble confidence threshold for pseudo-label CE in PCTE_A/PCTE_B")
+    cli.add_argument("--pcte-decoder-layers", type=int, default=2, help="ContextDecoder transformer layers for PCTE_B")
     cli.add_argument("--threshold", type=float, default=0.7)
     cli.add_argument("--beta", type=float, default=10.0)
     cli.add_argument("--refresh-interval", type=int, default=200)
@@ -81,7 +87,7 @@ def main():
     positive_ints = (
         "steps", "batch_size", "m1", "m2", "refresh_interval", "cpu_threads",
         "feature_batch_size", "eval_batch_size", "log_every", "checkpoint_every", "text_microbatch",
-        "damp_n_ctx", "damp_decoder_layers",
+        "damp_n_ctx", "damp_decoder_layers", "adapter_dim", "pcte_decoder_layers",
     )
     for name in positive_ints:
         if getattr(args, name) < 1:
@@ -90,10 +96,14 @@ def main():
         cli.error("workers and evaluation intervals cannot be negative")
     if (
         args.learning_rate <= 0
+        or args.adapter_lr <= 0
         or args.lambda_target < 0
         or args.ot_weight < 0
         or args.damp_u < 0
         or not 0.0 < args.damp_tau <= 1.0
+        or args.im_weight < 0
+        or args.pseudo_weight < 0
+        or not 0.0 < args.pseudo_threshold <= 1.0
         or args.beta < 0
         or args.entropy_margin < 0
         or args.entropy_ratio < 1.0
@@ -101,7 +111,7 @@ def main():
         or not 0.0 < args.max_norm_entropy <= 1.0
         or not 0 < args.threshold <= 1
     ):
-        cli.error("invalid learning rate, loss scale, OT/DAMP setting, beta, entropy gate/ratio/alpha/norm-entropy, or threshold")
+        cli.error("invalid learning rate, loss scale, OT/DAMP/PCTE-AB setting, beta, entropy gate/ratio/alpha/norm-entropy, or threshold")
     if args.stop_after is not None and args.stop_after < 1:
         cli.error("--stop-after must be positive")
 

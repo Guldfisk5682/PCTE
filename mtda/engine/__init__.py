@@ -1,6 +1,20 @@
+from .cross_modal import (
+    CoupledTeacherSnapshot,
+    CrossModalBranchOptimizers,
+    CrossModalTeacherRegistry,
+    SpatialTeacherSnapshot,
+    confidence_pseudo_ce,
+    ensemble_spl_coupled,
+    ensemble_spl_spatial,
+    evaluate_coupled_targets,
+    evaluate_spatial_pcte_targets,
+    pcte_a_step,
+    pcte_b_step,
+    target_im_loss,
+)
 from .diagnostics import bank_diagnostics, full_inference, prediction_statistics
 from .evaluate import accuracy, evaluate_targets
-from .runner import ALL_METHODS, run_experiment
+from .runner import ALL_METHODS, ENHANCED_METHODS, run_experiment
 from .schedule import MODES, SEQUENTIAL, VARIANTS, BudgetSchedule, default_admission_fractions, difficulty_order
 from .spl import compute_spl_soft_targets, exact_emd2, soft_cross_entropy
 from .teachers import (
@@ -22,10 +36,15 @@ __all__ = [
     "ALL_METHODS",
     "BranchOptimizers",
     "BudgetSchedule",
+    "CoupledTeacherSnapshot",
+    "CrossModalBranchOptimizers",
+    "CrossModalTeacherRegistry",
+    "ENHANCED_METHODS",
     "FUSION_MODES",
     "MODES",
     "SEQUENTIAL",
     "SourceCentroidBank",
+    "SpatialTeacherSnapshot",
     "TEACHER_GRAPHS",
     "TargetDomainClassBank",
     "TeacherRegistry",
@@ -35,15 +54,22 @@ __all__ = [
     "bank_diagnostics",
     "build_from_predictions",
     "compute_spl_soft_targets",
+    "confidence_pseudo_ce",
     "controlled_step",
     "crpl_step",
     "default_admission_fractions",
     "difficulty_order",
     "ensemble_spl",
+    "ensemble_spl_coupled",
+    "ensemble_spl_spatial",
+    "evaluate_coupled_targets",
+    "evaluate_spatial_pcte_targets",
     "evaluate_targets",
     "exact_emd2",
     "freeze_target",
     "full_inference",
+    "pcte_a_step",
+    "pcte_b_step",
     "predict_cache",
     "prediction_statistics",
     "rebuild_target_bank",
@@ -51,6 +77,7 @@ __all__ = [
     "soft_cross_entropy",
     "source_parameters",
     "source_step",
+    "target_im_loss",
     "train_step",
     "weight_diagnostics",
 ]
