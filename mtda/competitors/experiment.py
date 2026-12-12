@@ -429,13 +429,14 @@ def run_spatial_competitor(args):
         results, predictions = diagnose(stop, "final")
         reload = torch.load(root / "last.pt", weights_only=False, map_location="cpu")
         model.load_trainable_state_dict(reload["prompts"])
+        spatial_bs = min(int(args.eval_batch_size), 64)
         _, sample_predictions = _evaluate_spatial(
             model,
             resolved,
             datasets,
             batch_size=args.eval_batch_size,
             workers=args.workers,
-            limit=min(args.evaluation_limit or 37, 37),
+            limit=min(args.evaluation_limit or spatial_bs, spatial_bs),
         )
         for d in targets:
             if not torch.equal(sample_predictions[d], predictions[d][: len(sample_predictions[d])]):
