@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from .spl import compute_spl_soft_targets
 
 FUSION_MODES = ("base", "uniform", "distance")
-TEACHER_GRAPHS = ("full", "e2h", "entropy_gate", "ratio_gate", "soft_asym", "gated_asym")
+TEACHER_GRAPHS = ("none", "full", "e2h", "entropy_gate", "ratio_gate", "soft_asym", "gated_asym")
 
 
 class SourceCentroidBank(nn.Module):
@@ -227,6 +227,8 @@ class TeacherRegistry:
 
     def can_teach(self, teacher_domain, student_domain):
         if teacher_domain == student_domain or teacher_domain not in self.snapshots:
+            return False
+        if self.teacher_graph == "none":
             return False
         if self.teacher_graph in ("full", "soft_asym"):
             return True

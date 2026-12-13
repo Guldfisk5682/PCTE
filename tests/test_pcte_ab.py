@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from PIL import Image
 import pytest
@@ -413,4 +414,63 @@ def test_pcte_b_v2_shared_prompt_ind_selfmix_and_refresh(monkeypatch, tmp_path):
     summary = summarize(tmp_path / "runs_v2", tmp_path / "reports_v2")
     macro_all = next(r for r in summary[("office31", "RN50")]["macro"] if r["source"] == "All")
     assert macro_all["PCTE_B_ga3_h0.2_v2_m123"] is not None
+
+
+def test_teacher_graph_none_disables_cross_target_teachers(monkeypatch):
+    monkeypatch.setattr(clip_mod, "tokenize", _fake_tokenize_factory())
+    clip_model = _tiny_clip(vit=False)
+    names = ["backpack", "bike", "calculator"]
+    prompts = MTDAPromptGenerator(names, clip_model, clip_mod.tokenize, "Amazon", ["DSLR", "Webcam"], "A", seed=42, m1=2, m2=2)
+    base_tokens = clip_mod.tokenize([f"A photo of a {n}" for n in names])
+    model = SpatialPCTEModel(
+        clip_model,
+        prompts,
+        base_tokens,
+        decoder_layers=1,
+        transformer_width=16,
+        transformer_heads=2,
+        tokenize=clip_mod.tokenize,
+        use_domain_prior=True,
+    )
+    bank = SourceCentroidBank(len(names), 16)
+    registry = CrossModalTeacherRegistry(
+        SpatialTeacherSnapshot,
+        ["DSLR", "Webcam"],
+        len(names),
+        16,
+        teacher_graph="none",
+        entropies={"DSLR": 0.1, "Webcam": 0.8},
+    )
+    for dom in ("DSLR", "Webcam"):
+        registry.commit(SpatialTeacherSnapshot.capture(model, dom, step=10), None)
+        assert registry.references(dom) == []
+        torch.testing.assert_close(registry.teacher_weights(dom, []), torch.tensor([1.0]))
+
+    assert (
+        runner._method_label(SimpleNamespace(method="PCTE_B", teacher_graph="none", run_tag="v2_m123_no_teachers"))
+        == "PCTE_B_none_v2_m123_no_teachers"
+    )
+
+    optimizers = CrossModalBranchOptimizers(model, model.decoder_parameters(), updates=4)
+    out = pcte_b_step(
+        model,
+        bank,
+        registry,
+        optimizers,
+        model.encode_spatial(torch.randn(4, 3, 64, 64)),
+        torch.tensor([0, 1, 2, 0]),
+        {
+            "DSLR": model.encode_spatial(torch.randn(4, 3, 64, 64)),
+            "Webcam": model.encode_spatial(torch.randn(4, 3, 64, 64)),
+        },
+        pseudo_weight=1.0,
+        im_weight=1.0,
+        step=2,
+        total_steps=4,
+        ind_weight=1.0,
+        self_mix_max=0.9,
+        self_mix_gamma=2.0,
+    )
+    assert torch.isfinite(torch.tensor(out["total_loss"]))
+    assert all(p.grad is None for p in model.clip.parameters())
 
